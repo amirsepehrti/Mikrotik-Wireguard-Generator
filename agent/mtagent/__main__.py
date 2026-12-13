@@ -76,12 +76,20 @@ def cmd_serve(args):
     root = os.path.realpath(args.web_root or default_web_root())
     if not os.path.isfile(os.path.join(root, "index.html")):
         sys.exit("error: index.html not found in %s (use --web-root)" % root)
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        print("WARNING: listening on %s — router passwords will cross the network in plain HTTP. "
-              "Prefer 127.0.0.1 plus an SSH tunnel." % args.host, file=sys.stderr)
-    srv = AgentServer(args.host, args.port, root, quiet=args.quiet, extra_hosts=args.allow_host or ())
-    url = "http://%s:%d/" % ("127.0.0.1" if args.host in ("0.0.0.0", "127.0.0.1") else args.host,
-                             srv.server_address[1])
+    if bool(args.tls_cert) != bool(args.tls_key):
+        sys.exit("error: --tls-cert and --tls-key go together")
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.tls_cert:
+        print("WARNING: listening on %s without TLS — if this port is reachable from the network, router "
+              "passwords cross it in plain HTTP. Publish it on 127.0.0.1 (SSH tunnel) or use "
+              "--tls-cert/--tls-key." % args.host, file=sys.stderr)
+    hosts = list(args.allow_host or ())
+    for h in os.environ.get("MTAGENT_ALLOW_HOSTS", "").split(","):
+        if h.strip():
+            hosts.append(h.strip())
+    srv = AgentServer(args.host, args.port, root, quiet=args.quiet, extra_hosts=hosts,
+                      tls_cert=args.tls_cert or "", tls_key=args.tls_key or "")
+    url = "%s://%s:%d/" % (srv.scheme, "127.0.0.1" if args.host in ("0.0.0.0", "::", "127.0.0.1") else args.host,
+                           srv.server_address[1])
     print("mtagent %s — open %s  (Ctrl+C to stop)" % (__version__, url))
     if args.open:
         webbrowser.open(url)
@@ -151,11 +159,17 @@ def main(argv=None):
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd")
 
+    env = os.environ.get
     p = sub.add_parser("serve", help="run the web UI + local API (default)")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--web-root", help="folder that contains index.html (default: repo root)")
-    p.add_argument("--allow-host", action="append", help="extra Host name to accept (e.g. the LXC's DNS name)")
+    p.add_argument("--host", default=env("MTAGENT_HOST", "127.0.0.1"), help="listen address ($MTAGENT_HOST)")
+    p.add_argument("--port", type=int, default=int(env("MTAGENT_PORT", "8765")), help="($MTAGENT_PORT)")
+    p.add_argument("--web-root", default=env("MTAGENT_WEB_ROOT"),
+                   help="folder that contains index.html (default: repo root, $MTAGENT_WEB_ROOT)")
+    p.add_argument("--allow-host", action="append",
+                   help="extra host name the browser may use, e.g. the LXC's IP or DNS name "
+                        "(repeatable; also $MTAGENT_ALLOW_HOSTS, comma separated)")
+    p.add_argument("--tls-cert", default=env("MTAGENT_TLS_CERT"), help="PEM certificate → serve HTTPS ($MTAGENT_TLS_CERT)")
+    p.add_argument("--tls-key", default=env("MTAGENT_TLS_KEY"), help="PEM private key ($MTAGENT_TLS_KEY)")
     p.add_argument("--open", action="store_true", help="open the browser")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_serve)

@@ -99,6 +99,72 @@ In a later session, switch to *existing server* mode, set *First client IP* to t
 *# of clients* to how many you want to add. If a new key would reuse an address of an existing peer, the plan
 shows a conflict and nothing is changed.
 
+### Docker / Proxmox
+The image (`Dockerfile`) contains the UI and the agent with SSH support. It runs as a non-root user (uid 10001) on
+a read-only filesystem with no capabilities, and it stores nothing: no state, no credentials.
+
+**Where to run it on Proxmox.** A small VM with Docker is the setup Proxmox itself recommends. Docker inside an LXC
+also works, but the container needs nesting (and `keyctl` when it is unprivileged). On the Proxmox host:
+
+```bash
+pct set <CTID> --features nesting=1,keyctl=1 && pct reboot <CTID>
+```
+
+Inside the VM or LXC, install Docker Engine and the compose plugin
+([docs.docker.com/engine/install](https://docs.docker.com/engine/install/)), then:
+
+```bash
+git clone https://github.com/amirsepehrti/Mikrotik-Wireguard-Generator.git && cd Mikrotik-Wireguard-Generator && docker compose up -d --build
+```
+
+```bash
+docker compose ps && curl -s http://127.0.0.1:8765/api/health
+```
+
+**Access option A (default, recommended).** `docker-compose.yml` publishes the port on `127.0.0.1` only. Reach it
+from your PC with an SSH tunnel, then open `http://127.0.0.1:8765`:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 <USER>@<DOCKER_HOST_IP>
+```
+
+**Access option B (LAN, HTTPS).** Use this when you want to open the UI directly by the VM or LXC address.
+Create a certificate for that address and make the key readable by the container user:
+
+```bash
+mkdir -p tls && openssl req -x509 -newkey rsa:3072 -nodes -days 825 -keyout tls/key.pem -out tls/cert.pem -subj "/CN=mtagent" -addext "subjectAltName=IP:<DOCKER_HOST_IP>" && sudo chown 10001:10001 tls/key.pem && chmod 600 tls/key.pem
+```
+
+Then edit `docker-compose.yml`:
+- set `ports` to `"<DOCKER_HOST_IP>:8765:8765"`;
+- set `MTAGENT_ALLOW_HOSTS: "<DOCKER_HOST_IP>"`;
+- uncomment `MTAGENT_TLS_CERT`, `MTAGENT_TLS_KEY` and the `./tls:/tls:ro` volume.
+
+Run `docker compose up -d` and open `https://<DOCKER_HOST_IP>:8765`. Limit the port to your admin subnet with the
+Proxmox firewall. Anyone who can reach the agent can use it to talk to routers, although they still need the router
+password.
+
+**Router side.** The router sees connections from the Docker host's IP (NAT). Include that IP in the
+`address=` of `/ip service` (`www-ssl` / `ssh`) and of the `wg-agent` user.
+
+**Update / rollback.** The container is stateless, so updating is a rebuild:
+
+```bash
+git pull && docker compose up -d --build
+```
+
+To roll back, check out the previous commit and run the same command. To stop it, run `docker compose down`.
+
+| Variable | Default (image) | Meaning |
+|---|---|---|
+| `MTAGENT_HOST` | `0.0.0.0` | listen address inside the container |
+| `MTAGENT_PORT` | `8765` | listen port |
+| `MTAGENT_ALLOW_HOSTS` | – | extra host names/IPs the browser may use (comma separated) |
+| `MTAGENT_TLS_CERT` / `MTAGENT_TLS_KEY` | – | PEM files: serve HTTPS (TLS ≥ 1.2) |
+
+The same options exist as `serve` flags: `--host`, `--port`, `--allow-host`, `--tls-cert`, `--tls-key`.
+The Host check uses only the name, so a different published port (`-p 9000:8765`) works as is.
+
 ### Router preparation (RouterOS v7)
 REST over HTTPS needs a certificate on `www-ssl`. Replace the `<…>` placeholders:
 
@@ -186,9 +252,9 @@ To remove only the clients the agent added, filter by their comment, for example
 `/interface wireguard peers remove [find comment~"^wire-"]`. Run it with `print` first to see what matches.
 
 ### Agent security model
-- Listens on `127.0.0.1` only by default. `--host 0.0.0.0` prints a warning, because the router password would
-  travel in plain HTTP. On a server or LXC, prefer `ssh -L 8765:127.0.0.1:8765 <host>`.
-  When you must reach it by another name, also pass `--allow-host <name>` (otherwise the Host check answers 421).
+- Listens on `127.0.0.1` only by default. Listening elsewhere without TLS prints a warning, because the router
+  password would travel in plain HTTP. Use `--tls-cert/--tls-key` or an SSH tunnel (`ssh -L 8765:127.0.0.1:8765 <host>`).
+  When you reach it by another name, also pass `--allow-host <name>` (otherwise the Host check answers 421).
 - Rejects requests with a foreign `Host` header (DNS rebinding) or a foreign `Origin`. Every API call needs the
   `X-MTAgent` header, so other web sites cannot trigger it (CSRF). It never answers CORS pre‑flights.
 - Serves only `index.html`, `assets/` and `vendor/`. Router passwords exist only for the duration of one request
@@ -256,6 +322,7 @@ you supply the credentials once and everything is created for you.
 ## Project layout
 
 ```
+Dockerfile, docker-compose.yml   # container image + hardened compose file
 agent/
   mtagent/            # local agent: server.py (UI + API), planner.py (diff/apply/rollback),
                       # transport_rest.py, transport_ssh.py, __main__.py (CLI)

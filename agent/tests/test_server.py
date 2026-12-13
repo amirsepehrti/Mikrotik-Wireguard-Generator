@@ -156,3 +156,67 @@ def test_guess_wan_variants():
     # PPPoE: interface as gateway
     assert guess_wan(T([{"dst-address": "0.0.0.0/0", "active": "true", "gateway": "pppoe-out1"}])) == "pppoe-out1"
     assert guess_wan(T([])) == ""
+
+
+def test_host_name_parsing():
+    from mtagent.server import host_name
+    assert host_name("127.0.0.1:9000") == "127.0.0.1"
+    assert host_name("LXC-Agent.lan") == "lxc-agent.lan"
+    assert host_name("[::1]:8765") == "::1"
+    assert host_name("::1") == "::1"
+
+
+def test_published_port_may_differ(env):
+    # docker run -p 127.0.0.1:9000:8765 → the browser sends Host: 127.0.0.1:9000
+    _, port, creds = env
+    st, _, _ = req(port, "GET", "/", headers={"Host": "127.0.0.1:9000"})
+    assert st == 200
+    st, _, _ = req(port, "POST", "/api/test", {"router": creds},
+                   headers={"Host": "127.0.0.1:9000", "Origin": "http://127.0.0.1:9000",
+                            "X-MTAgent": "1", "Content-Type": "application/json"})
+    assert st == 200
+    # an Origin that is not exactly this page (other port / scheme) is refused
+    for origin in ("http://127.0.0.1:8080", "https://127.0.0.1:9000"):
+        st, _, _ = req(port, "POST", "/api/test", {"router": creds},
+                       headers={"Host": "127.0.0.1:9000", "Origin": origin,
+                                "X-MTAgent": "1", "Content-Type": "application/json"})
+        assert st == 403, origin
+
+
+def test_extra_allowed_host_and_tls(tmp_path):
+    import shutil
+    import ssl
+    import subprocess
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not installed")
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
+                    "-days", "1", "-subj", "/CN=agent"], check=True, capture_output=True)
+    router = FakeRouter()
+    with FakeRestServer(router) as rsrv:
+        agent = AgentServer("127.0.0.1", 0, ROOT, quiet=True, extra_hosts=["wg-agent.lan"],
+                            tls_cert=str(crt), tls_key=str(key))
+        threading.Thread(target=agent.serve_forever, daemon=True).start()
+        port = agent.server_address[1]
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            def call(headers, body=None, path="/api/test"):
+                c = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                c.request("POST" if body else "GET", path, body=json.dumps(body).encode() if body else None,
+                          headers=headers)
+                r = c.getresponse()
+                r.read()
+                c.close()
+                return r.status
+            creds = {"transport": "rest", "scheme": "http", "host": "127.0.0.1", "port": rsrv.server_address[1],
+                     "user": "admin", "password": "secret"}
+            h = {"Host": "wg-agent.lan:8443", "Origin": "https://wg-agent.lan:8443", "X-MTAgent": "1",
+                 "Content-Type": "application/json"}
+            assert call(h, {"router": creds}) == 200
+            assert call({"Host": "evil.lan:8443"}, path="/") == 421
+            assert call(dict(h, Origin="http://wg-agent.lan:8443"), {"router": creds}) == 403  # wrong scheme
+        finally:
+            agent.shutdown()
+            agent.server_close()

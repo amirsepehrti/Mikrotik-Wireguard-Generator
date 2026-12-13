@@ -15,6 +15,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import ssl
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,14 +99,16 @@ class AgentHandler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     def _host_ok(self) -> bool:
-        host = (self.headers.get("Host") or "").lower()
-        return host in self.server.allowed_hosts
+        # hostname only: a published Docker port may differ from the listening port,
+        # and DNS rebinding is about the name, not the port
+        return host_name(self.headers.get("Host") or "") in self.server.allowed_names
 
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
         if origin is None:
             return True
-        return origin.lower() in self.server.allowed_origins
+        # must be exactly this page's own origin (scheme://Host as the browser sent it)
+        return origin.lower() == "%s://%s" % (self.server.scheme, (self.headers.get("Host") or "").lower())
 
     # ---------- GET: static UI + health ----------
     def do_HEAD(self):
@@ -247,18 +250,41 @@ def guess_wan(t) -> str:
     return ""
 
 
+def host_name(value: str) -> str:
+    """'Name:port' / '[v6]:port' → lower-case name."""
+    v = value.strip().lower()
+    if v.startswith("["):
+        return v[1:v.find("]")] if "]" in v else v
+    return v.rsplit(":", 1)[0] if v.count(":") == 1 else v
+
+
 class AgentServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, host: str, port: int, web_root: str, quiet: bool = False, extra_hosts=()):
+    def __init__(self, host: str, port: int, web_root: str, quiet: bool = False, extra_hosts=(),
+                 tls_cert: str = "", tls_key: str = ""):
         super().__init__((host, port), AgentHandler)
         self.web_root = os.path.realpath(web_root)
         self.quiet = quiet
         self.apply_lock = threading.Lock()
-        real_port = self.server_address[1]
-        names = {"127.0.0.1", "localhost", host} | {h for h in extra_hosts if h}
-        self.allowed_hosts = {("%s:%d" % (n, real_port)).lower() for n in names}
-        self.allowed_origins = {("http://%s:%d" % (n, real_port)).lower() for n in names}
+        self.scheme = "http"
+        if tls_cert:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(tls_cert, tls_key or None)
+            # handshake in the request thread, so a stalled client cannot block accept()
+            self.socket = ctx.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+            self.scheme = "https"
+        names = {"127.0.0.1", "localhost", "::1"} | {host_name(h) for h in extra_hosts if h}
+        if host not in ("0.0.0.0", "::", ""):
+            names.add(host_name(host))
+        self.allowed_names = names
+
+    def handle_error(self, request, client_address):
+        # TLS clients that reject the certificate, port scanners …: one line, no traceback
+        if not self.quiet:
+            exc = sys.exc_info()[1]
+            sys.stderr.write("[mtagent] %s: %s\n" % (client_address[0], type(exc).__name__ if exc else "error"))
 
 
 def default_web_root() -> str:

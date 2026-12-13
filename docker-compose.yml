@@ -1,0 +1,29 @@
+# docker compose up -d   → http://127.0.0.1:8765 on the Docker host
+services:
+  mtagent:
+    build: .
+    image: mtagent:latest
+    container_name: mtagent
+    restart: unless-stopped
+    ports:
+      # default: only the Docker host itself can reach the agent (use an SSH tunnel from your PC).
+      # For LAN access, enable TLS below and change this to "8765:8765" (or "<HOST_LAN_IP>:8765:8765").
+      - "127.0.0.1:8765:8765"
+    environment:
+      # host names / IPs the browser may use besides 127.0.0.1/localhost (comma separated),
+      # e.g. "192.168.10.50,wg-agent.lan" — required when the UI is opened by that name
+      MTAGENT_ALLOW_HOSTS: ""
+      # HTTPS for LAN access (mount the files below):
+      # MTAGENT_TLS_CERT: /tls/cert.pem
+      # MTAGENT_TLS_KEY: /tls/key.pem
+    # volumes:
+    #   - ./tls:/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 100
