@@ -1,0 +1,24 @@
+name: agent-tests
+
+on:
+  push:
+    paths: ["agent/**", ".github/workflows/agent-tests.yml"]
+  pull_request:
+    paths: ["agent/**", ".github/workflows/agent-tests.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install pytest paramiko
+      - run: python -m pytest agent/tests -q

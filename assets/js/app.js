@@ -36,6 +36,7 @@
       namePrefix: val("namePrefix") || "wire",
       tunnelMode: val("tunnelMode"),
       extraAllowed: val("extraAllowed"),
+      wanIface: val("wanIface") || "ether1",
       dns: val("dns"),
       mtu: val("mtu"),
       keepalive: val("keepalive"),
@@ -65,6 +66,7 @@
     // must stay inside subnet and below the broadcast address
     if (lastInt >= net.broadcast) return t("errCount");
     if (s.keyMode === "existing" && !val("serverPub")) return t("errServerPub");
+    if (s.tunnelMode === "full" && !/^[A-Za-z0-9._<>-]+$/.test(s.wanIface)) return t("errWan");
     return null;
   }
 
@@ -183,7 +185,7 @@
         L.push("");
         L.push("/ip firewall nat");
         L.push('add chain=srcnat action=masquerade src-address=' + s.wgCidr +
-          ' out-interface=ether1 comment="WireGuard NAT (change ether1 to your WAN)"');
+          ' out-interface=' + s.wanIface + ' comment="WireGuard NAT"');
         L.push("/ip firewall filter");
         L.push('add chain=forward action=accept src-address=' + s.wgCidr + ' comment="Allow WireGuard forward"');
       }
@@ -234,7 +236,8 @@
       steps.push({ label: "ip-address", path: "/rest/ip/address", body: { address: s.serverIp + "/" + net.prefix, interface: s.ifaceName, comment: "WireGuard" } });
       steps.push({ label: "firewall", path: "/rest/ip/firewall/filter", body: { chain: "input", action: "accept", protocol: "udp", "dst-port": String(s.listenPort), comment: "Allow WireGuard" } });
       if (s.tunnelMode === "full") {
-        steps.push({ label: "nat", path: "/rest/ip/firewall/nat", body: { chain: "srcnat", action: "masquerade", "src-address": s.wgCidr, "out-interface": "ether1", comment: "WireGuard NAT" } });
+        steps.push({ label: "nat", path: "/rest/ip/firewall/nat", body: { chain: "srcnat", action: "masquerade", "src-address": s.wgCidr, "out-interface": s.wanIface, comment: "WireGuard NAT" } });
+        steps.push({ label: "forward", path: "/rest/ip/firewall/filter", body: { chain: "forward", action: "accept", "src-address": s.wgCidr, comment: "Allow WireGuard forward" } });
       }
       if (dnsViaRouter(s)) {
         steps.push({ method: "POST", label: "dns-allow-remote", path: "/rest/ip/dns/set", body: { "allow-remote-requests": "yes" } });
@@ -372,6 +375,7 @@
     syncClients(s, forceNew);
     renderClients(s);
     renderDeploy(s);
+    agentInvalidate();
     $("#downloadAllBtn").disabled = false;
     persistWorking();
     return true;
@@ -432,6 +436,253 @@
       }
     }
     logPush(t("pushDone"));
+  }
+
+  // ---------- direct apply through the local agent (mtagent) ----------
+  var agent = { available: false, transports: [], plan: null };
+
+  function fmt(str, o) {
+    return String(str).replace(/\{(\w+)\}/g, function (m, k) { return (o && o[k] !== undefined) ? o[k] : m; });
+  }
+  function escHtml(x) {
+    return String(x == null ? "" : x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  // desired state for the agent — mirrors buildServerScript()
+  function buildAgentSpec(s) {
+    var IP = window.IPUtils;
+    var net = IP.parseCidr(s.wgCidr);
+    var R = [];
+    var add = function (kind, props) { R.push({ kind: kind, props: props }); };
+    if (s.keyMode !== "existing") {
+      var ifp = { name: s.ifaceName, "listen-port": String(s.listenPort), "private-key": state.server.priv };
+      if (s.mtu) ifp.mtu = String(s.mtu);
+      add("wg-interface", ifp);
+      add("ip-address", { address: s.serverIp + "/" + net.prefix, interface: s.ifaceName, comment: "WireGuard" });
+      add("firewall-filter", { chain: "input", action: "accept", protocol: "udp", "dst-port": String(s.listenPort), comment: "Allow WireGuard" });
+      if (s.tunnelMode === "full") {
+        add("firewall-nat", { chain: "srcnat", action: "masquerade", "src-address": s.wgCidr, "out-interface": s.wanIface, comment: "WireGuard NAT" });
+        add("firewall-filter", { chain: "forward", action: "accept", "src-address": s.wgCidr, comment: "Allow WireGuard forward" });
+      }
+      if (dnsViaRouter(s)) {
+        add("dns", { "allow-remote-requests": "yes" });
+        add("firewall-filter", { chain: "input", action: "accept", protocol: "udp", "dst-port": "53", "in-interface": s.ifaceName, comment: "Allow DNS from WireGuard" });
+        add("firewall-filter", { chain: "input", action: "accept", protocol: "tcp", "dst-port": "53", "in-interface": s.ifaceName, comment: "Allow DNS from WireGuard" });
+      }
+    } else {
+      add("wg-interface-check", { name: s.ifaceName, "public-key": state.server.pub });
+    }
+    state.clients.forEach(function (c) {
+      var p = { interface: s.ifaceName, "public-key": c.pub, "allowed-address": c.ip + "/32", comment: sanitizeComment(c.name) };
+      if (s.usePsk) p["preshared-key"] = c.psk;
+      add("wg-peer", p);
+    });
+    return { resources: R };
+  }
+
+  function agentRouter(withPassword) {
+    var r = {
+      transport: val("agentTransport") || "rest",
+      scheme: val("routerScheme") || "https",
+      host: val("routerHost"),
+      port: val("routerPort") || null,
+      user: val("routerUser") || "admin",
+      fingerprint: val("agentFingerprint")
+    };
+    if (withPassword) r.password = $("#routerPass").value;
+    return r;
+  }
+  function agentOptions() {
+    return {
+      backup: $("#optBackup").checked,
+      rollback_on_error: $("#optRollback").checked,
+      place_before_drop: $("#optPlaceBefore").checked
+    };
+  }
+  function agentLog(msg, reset) {
+    var el = $("#agentLog");
+    if (reset) el.textContent = "";
+    if (msg) { el.textContent += msg + "\n"; el.scrollTop = el.scrollHeight; }
+  }
+  function agentBusy(on) {
+    ["#agentTestBtn", "#agentPlanBtn"].forEach(function (id) { $(id).disabled = on || !agent.available; });
+    $("#agentApplyBtn").disabled = on || !agent.available || !agentPlanApplicable();
+  }
+  function agentPlanApplicable() {
+    var p = agent.plan;
+    return !!(p && p.summary.conflict === 0 && (p.summary.create + p.summary.update) > 0);
+  }
+  // fingerprint of everything a plan depends on (settings, keys, router, options)
+  function agentSignature() {
+    try {
+      return JSON.stringify([buildAgentSpec(readSettings()), agentRouter(true), agentOptions()]);
+    } catch (e) { return ""; }
+  }
+  // a real settings / credential change makes the previewed plan stale
+  function agentInvalidate() {
+    if (!agent.plan) return;
+    if (agent.planSig && agent.planSig === agentSignature()) return;
+    agent.plan = null;
+    $("#agentPlan").hidden = true;
+    $("#agentApplyBtn").disabled = true;
+  }
+
+  async function agentCall(path, payload) {
+    var res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MTAgent": "1" },
+      body: JSON.stringify(payload)
+    });
+    var body;
+    try { body = await res.json(); } catch (e) { body = { error: "HTTP " + res.status }; }
+    return { status: res.status, body: body };
+  }
+
+  function renderAgentStatus() {
+    var el = $("#agentStatus");
+    if (agent.available) {
+      el.className = "agent-status ok";
+      el.textContent = fmt(t("agentOk"), { v: agent.version, t: agent.transports.join(", ") });
+    } else {
+      el.className = "agent-status warn";
+      el.innerHTML = t("agentMissing");
+    }
+    var sshOpt = $("#agentTransport option[value=ssh]");
+    if (sshOpt) sshOpt.disabled = agent.available && agent.transports.indexOf("ssh") === -1;
+    agentBusy(false);
+  }
+
+  async function detectAgent() {
+    agent.available = false;
+    if (location.protocol === "http:" || location.protocol === "https:") {
+      try {
+        var r = await fetch("/api/health", { cache: "no-store" });
+        if (r.ok) {
+          var j = await r.json();
+          if (j && j.agent === "mtagent") {
+            agent.available = true; agent.version = j.version; agent.transports = j.transports || ["rest"];
+          }
+        }
+      } catch (e) { /* not served by the agent */ }
+    }
+    renderAgentStatus();
+  }
+
+  function agentPrecheck() {
+    var s = readSettings();
+    var err = validate(s);
+    if (err) { agentLog("✗ " + err, true); return null; }
+    if (!state.clients.length) build(false);
+    if (!val("routerHost")) { agentLog("✗ " + t("errRouterHost"), true); return null; }
+    if (val("agentTransport") === "ssh" && agent.transports.indexOf("ssh") === -1) {
+      agentLog("✗ " + t("agentNoSsh"), true); return null;
+    }
+    return readSettings();
+  }
+
+  async function agentTest() {
+    if (!agentPrecheck()) return;
+    agentBusy(true);
+    agentLog(t("agentConnecting"), true);
+    try {
+      var r = await agentCall("/api/test", { router: agentRouter(true) });
+      if (r.status !== 200) { agentLog("✗ " + (r.body.error || r.status)); return; }
+      var i = r.body.router;
+      agentLog("✓ " + fmt(t("agentTestOk"), { id: i.identity, v: i.version, b: i.board, tr: i.transport }));
+      if (i.tls_fingerprint) agentLog("  TLS sha256: " + i.tls_fingerprint);
+      if (i.ssh_fingerprint) agentLog("  SSH host key: " + i.ssh_fingerprint);
+      if (r.body.wireguard_interfaces && r.body.wireguard_interfaces.length)
+        agentLog("  WireGuard: " + r.body.wireguard_interfaces.join(", "));
+      if (r.body.wan_guess) {
+        agentLog("  " + fmt(t("agentWanGuess"), { w: r.body.wan_guess }));
+        if (!val("wanIface")) { $("#wanIface").value = r.body.wan_guess; rebuild(); }
+        else if (val("wanIface") !== r.body.wan_guess && val("tunnelMode") === "full")
+          agentLog("  ⚠ " + fmt(t("agentWanDiffers"), { w: r.body.wan_guess, f: val("wanIface") }));
+      }
+    } catch (e) {
+      agentLog("✗ " + e.message);
+    } finally { agentBusy(false); }
+  }
+
+  function renderPlan(plan) {
+    var box = $("#agentPlan");
+    var rows = plan.items.map(function (it) {
+      return '<tr class="act-' + escHtml(it.action) + '"><td><span class="pill">' + escHtml(t("act_" + it.action)) +
+        "</span></td><td>" + escHtml(it.label) + '</td><td class="reason">' + escHtml(it.reason) + "</td></tr>";
+    }).join("");
+    var sm = plan.summary;
+    var html = '<p class="plan-summary">' + escHtml(fmt(t("agentSummary"), { c: sm.create, u: sm.update, s: sm.skip, x: sm.conflict })) + "</p>";
+    (plan.warnings || []).forEach(function (w) { html += '<p class="hint warn">⚠ ' + escHtml(w) + "</p>"; });
+    html += '<div class="plan-scroll"><table class="plan-table"><tbody>' + rows + "</tbody></table></div>";
+    if (sm.conflict) html += '<p class="hint warn">' + escHtml(t("agentConflicts")) + "</p>";
+    else if (!(sm.create + sm.update)) html += '<p class="hint">' + escHtml(t("agentNothing")) + "</p>";
+    box.innerHTML = html;
+    box.hidden = false;
+  }
+
+  async function agentPlan() {
+    var s = agentPrecheck();
+    if (!s) return;
+    agent.plan = null;
+    agentBusy(true);
+    agentLog(t("agentConnecting"), true);
+    try {
+      var r = await agentCall("/api/plan", { router: agentRouter(true), spec: buildAgentSpec(s), options: agentOptions() });
+      if (r.status !== 200) { agentLog("✗ " + (r.body.error || r.status)); $("#agentPlan").hidden = true; return; }
+      var i = r.body.router;
+      agentLog("✓ " + fmt(t("agentTestOk"), { id: i.identity, v: i.version, b: i.board, tr: i.transport }));
+      agent.plan = r.body.plan;
+      agent.planSig = agentSignature();
+      renderPlan(agent.plan);
+    } catch (e) {
+      agentLog("✗ " + e.message);
+    } finally { agentBusy(false); }
+  }
+
+  async function agentApply() {
+    var s = agentPrecheck();
+    if (!s || !agentPlanApplicable()) return;
+    var sm = agent.plan.summary;
+    if (!window.confirm(fmt(t("agentConfirm"), { n: sm.create + sm.update, h: val("routerHost") }))) return;
+    agentBusy(true);
+    agentLog(t("agentApplying"), true);
+    try {
+      var r = await agentCall("/api/apply", { router: agentRouter(true), spec: buildAgentSpec(s), options: agentOptions(), confirm: true });
+      (r.body.log || []).forEach(function (l) { agentLog(l); });
+      if (r.body.backup) agentLog(t("agentBackup") + " " + r.body.backup);
+      if (r.status === 200 && r.body.ok) agentLog("✓ " + t("agentApplied"));
+      else {
+        agentLog("✗ " + t("agentFailed") + " " + (r.body.error || r.status));
+        if (r.body.rolled_back) agentLog("↺ " + t("agentRolledBack"));
+      }
+    } catch (e) {
+      agentLog("✗ " + e.message);
+    } finally {
+      agent.plan = null;
+      $("#agentPlan").hidden = true;
+      agentBusy(false);
+    }
+  }
+
+  function downloadAgentSpec() {
+    var s = readSettings();
+    var err = validate(s);
+    if (err) { agentLog("✗ " + err, true); return; }
+    if (!state.clients.length) build(false);
+    var doc = { router: agentRouter(false), options: agentOptions(), spec: buildAgentSpec(readSettings()) };
+    if (!doc.router.port) delete doc.router.port;
+    downloadText("mikrotik-agent-spec.json", JSON.stringify(doc, null, 2));
+  }
+
+  // show only the credential fields that matter for the active tab / transport
+  function updateCredsUi() {
+    var active = document.querySelector(".tab.active");
+    var tab = active ? active.dataset.tab : "script";
+    $("#credsBlock").hidden = (tab === "script");
+    $("#agentTransportField").hidden = (tab !== "agent");
+    var ssh = (tab === "agent" && val("agentTransport") === "ssh");
+    $("#routerSchemeField").hidden = ssh;
+    $("#routerPort").placeholder = ssh ? "22" : "443 / 80";
   }
 
   // ---------- zip ----------
@@ -497,6 +748,15 @@
     });
     $("#downloadAllBtn").addEventListener("click", downloadAll);
     $("#pushBtn").addEventListener("click", pushToRouter);
+    $("#agentTestBtn").addEventListener("click", agentTest);
+    $("#agentPlanBtn").addEventListener("click", agentPlan);
+    $("#agentApplyBtn").addEventListener("click", agentApply);
+    $("#agentSpecBtn").addEventListener("click", downloadAgentSpec);
+    $("#agentTransport").addEventListener("change", function () { updateCredsUi(); agentInvalidate(); persistWorking(); });
+    ["agentFingerprint", "optBackup", "optRollback", "optPlaceBefore"].forEach(function (id) {
+      var el = $("#" + id);
+      el.addEventListener(el.type === "checkbox" ? "change" : "input", function () { agentInvalidate(); persistWorking(); });
+    });
 
     // tabs
     document.querySelectorAll(".tab").forEach(function (tab) {
@@ -507,8 +767,7 @@
         document.querySelectorAll(".tabpanel").forEach(function (p) {
           p.hidden = (p.dataset.panel !== name);
         });
-        // router credentials are only relevant for the curl + push tabs
-        $("#credsBlock").hidden = (name === "script");
+        updateCredsUi();
       });
     });
 
@@ -523,7 +782,7 @@
     // live rebuild on settings change (keys preserved)
     var liveIds = ["endpointHost", "listenPort", "ifaceName", "wgCidr", "serverIp",
       "firstClientIp", "clientCount", "namePrefix", "tunnelMode", "extraAllowed",
-      "dns", "mtu", "keepalive", "usePsk"];
+      "wanIface", "dns", "mtu", "keepalive", "usePsk"];
     var deb;
     liveIds.forEach(function (id) {
       var el = $("#" + id);
@@ -540,6 +799,7 @@
       var ev = (el.tagName === "SELECT") ? "change" : "input";
       el.addEventListener(ev, function () {
         if (state.clients.length) $("#curlScript").textContent = buildCurl(readSettings());
+        agentInvalidate();
         persistWorking();
       });
     });
@@ -634,6 +894,7 @@
 
   function updateTunnelUi() {
     $("#extraAllowedField").style.display = (val("tunnelMode") === "full") ? "none" : "";
+    $("#wanIfaceField").style.display = (val("tunnelMode") === "full") ? "" : "none";
   }
   // visibility only — never touches the keys (used when loading a profile)
   function updateKeyModeUi() {
@@ -662,13 +923,15 @@
   var SAVE_FIELDS = ["endpointHost", "listenPort", "ifaceName", "wgCidr", "serverIp",
     "firstClientIp", "clientCount", "namePrefix", "tunnelMode", "extraAllowed",
     "dns", "mtu", "keepalive", "serverKeyMode", "serverPriv", "serverPub",
-    "routerScheme", "routerHost", "routerPort", "routerUser"];
+    "routerScheme", "routerHost", "routerPort", "routerUser",
+    "wanIface", "agentTransport", "agentFingerprint"];
   var LS_LAST = "wg_last", LS_PROFILES = "wg_profiles", LS_ACTIVE = "wg_active";
 
   function collectValues() {
     var d = {};
     SAVE_FIELDS.forEach(function (id) { var el = $("#" + id); if (el) d[id] = el.value; });
     d.usePsk = $("#usePsk").checked;
+    d.agentOpts = agentOptions();
     return d;
   }
   function applyValues(d) {
@@ -677,11 +940,17 @@
       if (d[id] !== undefined) { var el = $("#" + id); if (el) el.value = d[id]; }
     });
     if (d.usePsk !== undefined) $("#usePsk").checked = !!d.usePsk;
+    if (d.agentOpts) {
+      $("#optBackup").checked = d.agentOpts.backup !== false;
+      $("#optRollback").checked = d.agentOpts.rollback_on_error !== false;
+      $("#optPlaceBefore").checked = d.agentOpts.place_before_drop !== false;
+    }
     // sync server-key state from the restored inputs (no regeneration)
     state.server.priv = $("#serverPriv").value;
     state.server.pub = $("#serverPub").value;
     updateKeyModeUi();
     updateTunnelUi();
+    updateCredsUi();
   }
   function lsGet(k, fallback) { try { return localStorage.getItem(k); } catch (e) { return fallback; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
@@ -831,11 +1100,15 @@
   function refreshPushPlaceholder() {
     var log = $("#pushLog");
     if (log) log.setAttribute("data-ph", t("pushPlaceholder"));
+    var alog = $("#agentLog");
+    if (alog) alog.setAttribute("data-ph", t("agentPlaceholder"));
   }
 
   window.App = {
     onLangChange: function () {
       refreshPushPlaceholder();
+      if ($("#agentStatus")) renderAgentStatus();
+      if (agent.plan && !$("#agentPlan").hidden) renderPlan(agent.plan);
       if (state.clients.length) {
         var s = readSettings();
         renderClients(s);
@@ -862,5 +1135,8 @@
       build(true);
     }
     syncBulkName();
+    updateTunnelUi();
+    updateCredsUi();
+    detectAgent();
   });
 })();

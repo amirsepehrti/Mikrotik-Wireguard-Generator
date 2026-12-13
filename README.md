@@ -17,9 +17,12 @@ locally in your browser — nothing is uploaded anywhere.
 - 🔑 **Curve25519 keys in the browser** (private / public / preshared) using the official WireGuard JS implementation.
 - 🌐 **Proper addressing** — any IPv4 subnet/CIDR, validated; server IP, first client IP and client count all checked to fit the subnet.
 - 📱 **QR code + `.conf` download** per client, plus **Download all** as a `.zip` (configs + `mikrotik-setup.rsc` + `auto-add-curl.sh`).
-- 🪛 **Three ways to deploy to MikroTik:**
-  1. **RouterOS script** — paste into Winbox › New Terminal (most reliable).
-  2. **Auto add (`curl`)** — give it the router user/pass and run the generated REST‑API commands.
+- ⚡ **Direct apply (new)** — a small local agent (`agent/`, Python, stdlib‑only for REST) connects to the
+  router over **HTTPS REST API** or **SSH** and applies everything for you: connection test, **dry‑run diff**,
+  **backup on the router**, idempotent apply, **automatic rollback** if a step fails. No import, no copy/paste.
+- 🪛 **Other ways to deploy to MikroTik:**
+  1. **RouterOS script** — paste into Winbox › New Terminal.
+  2. **Auto add (`curl` / `.ps1`)** — give it the router user/pass and run the generated REST‑API commands.
   3. **Push (advanced)** — best‑effort `fetch()` from the browser (see caveats).
 - 🧠 **Existing server mode** — paste only the server public key to add peers to a router that already has WireGuard.
 - 🌍 **Split / full tunnel** with automatic NAT + forward rules for full tunnel.
@@ -49,7 +52,136 @@ A `.nojekyll` file is included so all assets are served as‑is.
 
 ---
 
-## Deploying to MikroTik
+## Direct apply with the local agent
+
+Browsers cannot open SSH, and they block direct REST calls to the router (no CORS headers,
+self‑signed TLS, mixed content). The agent solves that: it serves this same UI on
+`http://127.0.0.1:8765` and talks to the router itself.
+
+```
+Browser (this UI) ──same origin──▶ mtagent (127.0.0.1:8765) ──HTTPS REST / SSH──▶ MikroTik
+```
+
+### Run it
+Requirements: Python ≥ 3.9. REST needs nothing else; SSH needs `paramiko`.
+
+```bash
+cd agent
+python3 -m mtagent            # → open http://127.0.0.1:8765
+```
+
+```bash
+pip install -r agent/requirements.txt   # optional: only for the SSH transport
+```
+
+In the UI: **Deploy to MikroTik › ⚡ Direct apply (agent)** → fill in router address/user/password →
+**Test connection** → **Preview changes** → **Apply to router**.
+
+### What "apply" does
+1. Re‑reads the router and builds a plan: `create` / `update` / `unchanged` / `conflict`.
+2. **Refuses to change anything if there is any conflict**, for example:
+   - an interface with the same name already exists with a different key or port (a live interface is never modified);
+   - the tunnel address is already on another interface;
+   - a client IP is already used by a different peer;
+   - in *existing server* mode, the interface is missing or its public key differs from the one in the settings.
+3. Saves a backup on the router (`/system backup save name=wg-agent-<timestamp>`, plus an `/export` `.rsc` when
+   the router allows it).
+4. Applies the changes in order. `accept` rules are placed **above the first drop/reject rule** of their chain
+   (you can switch this off). Peers are matched by public key, so re‑running only adds the new clients.
+5. If any step fails, every change made in this run is undone (removed / restored), in reverse order.
+
+Nothing is ever deleted that the agent did not create in the same run.
+
+### Router preparation (RouterOS v7)
+REST over HTTPS needs a certificate on `www-ssl`. Replace the `<…>` placeholders:
+
+```
+/certificate add name=wg-agent-ca common-name=wg-agent-ca key-usage=key-cert-sign,crl-sign
+/certificate sign wg-agent-ca
+/certificate add name=wg-agent-https common-name=<ROUTER_IP> subject-alt-name=IP:<ROUTER_IP>
+/certificate sign wg-agent-https ca=wg-agent-ca
+/ip service set www-ssl certificate=wg-agent-https disabled=no address=<ADMIN_SUBNET>
+```
+
+For SSH, the `ssh` service must be enabled (`/ip service print`). The SSH transport reads with `:serialize`,
+so it needs RouterOS **7.13+**. Use REST on older v7 releases.
+
+Use a dedicated user instead of `admin`. Policy names differ between RouterOS releases. Start with the line
+below, and if the router answers `not enough permissions`, add the missing policy (`/user group print` lists them):
+
+```
+/user group add name=wg-agent policy=read,write,api,rest-api,ssh,sensitive,policy
+/user add name=wg-agent group=wg-agent password="<STRONG_PASSWORD>" address=<ADMIN_SUBNET>
+```
+
+**Pin the router identity.** **Test connection** prints the TLS sha256 (or SSH host key) fingerprint.
+Paste it into *Pinned fingerprint*, and from then on the agent refuses to talk to anything else
+(protection against MITM on the self‑signed certificate).
+
+### Headless / automation (CLI)
+**⬇ Spec for CLI (.json)** downloads the desired state. It contains the server private key and preshared keys,
+so keep it secret. The password is taken from `$MT_PASSWORD` or a prompt, never from the command line.
+
+```bash
+cd agent && python3 -m mtagent test --host <ROUTER_IP> --user wg-agent
+```
+
+```bash
+cd agent && python3 -m mtagent plan --spec /path/to/mikrotik-agent-spec.json
+```
+
+```bash
+cd agent && python3 -m mtagent apply --spec /path/to/mikrotik-agent-spec.json
+```
+
+```bash
+cd agent && python3 -m mtagent fingerprint --host <ROUTER_IP>
+```
+
+Exit codes: `plan` returns 1 if there are conflicts; `apply` returns 2 if it failed (after rollback).
+
+### Verify on the router
+
+```
+/interface wireguard print
+/interface wireguard peers print where interface=wg0
+/ip firewall filter print where comment~"WireGuard"
+/file print where name~"wg-agent"
+```
+
+### Manual rollback
+Every apply that changes something leaves `wg-agent-<timestamp>.backup` on the router. Restoring it
+**reboots the router** and restores the *whole* configuration:
+
+```
+/system backup load name=wg-agent-<timestamp>.backup
+```
+
+To remove only the clients the agent added, filter by their comment, for example
+`/interface wireguard peers remove [find comment~"^wire-"]`. Run it with `print` first to see what matches.
+
+### Agent security model
+- Listens on `127.0.0.1` only by default. `--host 0.0.0.0` prints a warning, because the router password would
+  travel in plain HTTP. On a server or LXC, prefer `ssh -L 8765:127.0.0.1:8765 <host>`.
+  When you must reach it by another name, also pass `--allow-host <name>` (otherwise the Host check answers 421).
+- Rejects requests with a foreign `Host` header (DNS rebinding) or a foreign `Origin`. Every API call needs the
+  `X-MTAgent` header, so other web sites cannot trigger it (CSRF). It never answers CORS pre‑flights.
+- Serves only `index.html`, `assets/` and `vendor/`. Router passwords exist only for the duration of one request
+  and are never logged or written to disk. The UI never stores the password.
+
+### Tests
+
+```bash
+pip install pytest paramiko && python3 -m pytest agent/tests -q
+```
+
+The tests run the planner against an in‑memory RouterOS imitation over both transports (REST server + SSH
+CLI emulator): idempotency, conflicts, rule ordering, rollback, TLS pinning and the HTTP API's
+CSRF/rebinding guards.
+
+---
+
+## Deploying to MikroTik (without the agent)
 
 ### RouterOS REST API (for the `curl` / push methods)
 RouterOS v7 only. Enable the web service on the router first:
@@ -91,6 +223,10 @@ you supply the credentials once and everything is created for you.
 ## Project layout
 
 ```
+agent/
+  mtagent/            # local agent: server.py (UI + API), planner.py (diff/apply/rollback),
+                      # transport_rest.py, transport_ssh.py, __main__.py (CLI)
+  tests/              # pytest + fake RouterOS
 index.html
 assets/
   css/styles.css
@@ -112,3 +248,4 @@ for you, swap that one file for a permissive X25519 implementation.
 - Treat generated `.conf` files and QR codes as secrets — they contain private keys.
 - Prefer the preshared‑key option for post‑quantum‑ish resistance.
 - The server private key only appears when you let the tool generate it; in *existing* mode it never touches the browser.
+- The agent spec JSON and the `.zip` contain private keys. Store them like secrets.
