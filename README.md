@@ -63,7 +63,7 @@ Browser (this UI) ──same origin──▶ mtagent (127.0.0.1:8765) ──HTTP
 ```
 
 ### Run it
-Requirements: Python ≥ 3.9. REST needs nothing else; SSH needs `paramiko`.
+Requirements: Python ≥ 3.10 (tested on 3.10 and 3.13). REST needs nothing else; SSH needs `paramiko`.
 
 ```bash
 cd agent
