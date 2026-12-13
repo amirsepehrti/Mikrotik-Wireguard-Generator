@@ -13,6 +13,9 @@ import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from mtagent.planner import clamp_key
+from mtagent.x25519 import public_from_private
+
 LIST_MENUS = ("interface", "interface/wireguard", "interface/wireguard/peers", "ip/address",
               "ip/firewall/filter", "ip/firewall/nat", "ip/route")
 SINGLE_MENUS = ("ip/dns", "system/resource", "system/identity")
@@ -85,7 +88,12 @@ class FakeRouter:
                 if any(x["name"] == props.get("name") for x in self.lists[menu]):
                     raise RouterError("failure: already have interface with such name")
                 priv = props.get("private-key", "")
-                props["public-key"] = "PUB" + hashlib.sha256(priv.encode()).hexdigest()[:40] + "="
+                pub = public_from_private(priv)
+                if pub is None:  # tests may use placeholder keys
+                    pub = "PUB" + hashlib.sha256(priv.encode()).hexdigest()[:40] + "="
+                else:  # like RouterOS: store the clamped private key
+                    props["private-key"] = clamp_key(priv)
+                props["public-key"] = pub
                 props.setdefault("mtu", "1420")
                 props.setdefault("disabled", "false")
                 props["running"] = "true"
@@ -127,6 +135,8 @@ class FakeRouter:
         with self.lock:
             self.calls.append((command, dict(props)))
             if command == "system/backup/save":
+                if getattr(self, "deny_backup", False):
+                    raise RouterError("not enough permissions (9)")
                 self.backups.append(props.get("name"))
                 return []
             if command == "export":

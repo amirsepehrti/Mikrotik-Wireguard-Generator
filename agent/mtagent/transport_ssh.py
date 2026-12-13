@@ -37,6 +37,8 @@ def _flatten(v: Any) -> str:
         return ",".join(_flatten(x) for x in v)
     if v is None:
         return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))  # :serialize prints numbers as 13231.000000 (RouterOS 7.24)
     return str(v)
 
 

@@ -92,6 +92,13 @@ In the UI: **Deploy to MikroTik › ⚡ Direct apply (agent)** → fill in route
 
 Nothing is ever deleted that the agent did not create in the same run.
 
+**Adding clients later.** Client keys live only in the browser session, and only the server keys are saved in a
+profile. In the same session, just raise *# of clients*, then Preview and Apply: existing peers stay unchanged and
+only the new ones are created. **Do not press ⚡ Generate**, because it creates new keys for every client.
+In a later session, switch to *existing server* mode, set *First client IP* to the next free address and
+*# of clients* to how many you want to add. If a new key would reuse an address of an existing peer, the plan
+shows a conflict and nothing is changed.
+
 ### Router preparation (RouterOS v7)
 REST over HTTPS needs a certificate on `www-ssl`. Replace the `<…>` placeholders:
 
@@ -103,16 +110,34 @@ REST over HTTPS needs a certificate on `www-ssl`. Replace the `<…>` placeholde
 /ip service set www-ssl certificate=wg-agent-https disabled=no address=<ADMIN_SUBNET>
 ```
 
+On RouterOS 7.24 the `address=` value is shown as `available-from` in `/ip service print`.
+
 For SSH, the `ssh` service must be enabled (`/ip service print`). The SSH transport reads with `:serialize`,
 so it needs RouterOS **7.13+**. Use REST on older v7 releases.
 
-Use a dedicated user instead of `admin`. Policy names differ between RouterOS releases. Start with the line
-below, and if the router answers `not enough permissions`, add the missing policy (`/user group print` lists them):
+Use a dedicated user instead of `admin`. This policy set was verified on RouterOS **7.24.8** (CHR) with a
+freshly created user, for the whole flow (test, plan, apply, backup, export, re‑plan) over both HTTPS REST and SSH:
 
 ```
-/user group add name=wg-agent policy=read,write,api,rest-api,ssh,sensitive,policy
+/user group add name=wg-agent policy=read,write,api,rest-api,ssh,test,policy,ftp
 /user add name=wg-agent group=wg-agent password="<STRONG_PASSWORD>" address=<ADMIN_SUBNET>
 ```
+
+| Policy | Needed for |
+|---|---|
+| `read`, `write` | reading and changing the configuration |
+| `api` + `rest-api` | REST transport (without `api`, REST answers `not allowed`) |
+| `ssh` | SSH transport |
+| `test` + `policy` | `/system backup save` (without them: `not enough permissions`) |
+| `ftp` | `/export file=…` (optional: if it is missing, the export is skipped with a warning) |
+
+`sensitive` is **not** needed. Without it, RouterOS shows keys as `*****`, so the agent compares the interface by its
+public key, which it derives from the private key itself, and leaves masked preshared keys out of the comparison.
+Drop `ssh` if you only use REST, or `api,rest-api` if you only use SSH. If you untick the backup option, the user only
+needs `read,write` plus the transport policies.
+
+> RouterOS caches a user's permissions. After editing a group's policies, re‑assign the user to the group, or
+> create the user again, before you test.
 
 **Pin the router identity.** **Test connection** prints the TLS sha256 (or SSH host key) fingerprint.
 Paste it into *Pinned fingerprint*, and from then on the agent refuses to talk to anything else
@@ -170,6 +195,14 @@ To remove only the clients the agent added, filter by their comment, for example
   and are never logged or written to disk. The UI never stores the password.
 
 ### Tests
+
+Verified against a real **RouterOS 7.24.8 CHR** (lab, Dec 2026), over HTTP REST, HTTPS REST with a pinned
+self‑signed certificate, and SSH. Covered: plan, apply, idempotent re‑plan, rule placement before the first drop,
+rollback on a router‑side error (the router ended byte‑identical to the snapshot taken before), conflict detection,
+`existing server` mode, the policy table above, and the browser flow through the agent. Not tested: hardware
+routers, RouterOS releases other than 7.24.8, IPv6 tunnel addressing.
+
+Offline tests:
 
 ```bash
 pip install pytest paramiko && python3 -m pytest agent/tests -q

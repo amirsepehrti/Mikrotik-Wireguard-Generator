@@ -136,3 +136,23 @@ def test_api_errors(env):
     assert st == 400
     st, body, _ = req(port, "POST", "/api/nope", {"router": creds})
     assert st == 404
+
+
+def test_guess_wan_variants():
+    from mtagent.server import guess_wan
+
+    class T:
+        def __init__(self, routes):
+            self.routes = routes
+
+        def list(self, menu):
+            return self.routes
+    # REST style (immediate-gw present)
+    assert guess_wan(T([{"dst-address": "0.0.0.0/0", "active": "true", "gateway": "10.0.2.2",
+                         "immediate-gw": "10.0.2.2%ether1"}])) == "ether1"
+    # SSH :serialize style (no immediate-gw) — seen on RouterOS 7.24.8
+    assert guess_wan(T([{"dst-address": "0.0.0.0/0", "active": "true", "gateway": "10.0.2.2"},
+                        {"dst-address": "10.0.2.0/24", "active": "true", "gateway": "ether1"}])) == "ether1"
+    # PPPoE: interface as gateway
+    assert guess_wan(T([{"dst-address": "0.0.0.0/0", "active": "true", "gateway": "pppoe-out1"}])) == "pppoe-out1"
+    assert guess_wan(T([])) == ""

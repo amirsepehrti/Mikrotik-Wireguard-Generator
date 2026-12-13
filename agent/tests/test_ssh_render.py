@@ -57,3 +57,8 @@ def test_ssh_without_paramiko_or_host_reports_clearly(monkeypatch):
     from mtagent.errors import ConnectError
     with pytest.raises(ConnectError, match="paramiko"):
         SshTransport("127.0.0.1", "u", "p").connect()
+
+
+def test_serialize_float_numbers_are_normalised():
+    # RouterOS 7.24.8 prints integers as 13231.000000 in :serialize output
+    assert parse_serialized('[{"dst-port":13231.000000,"ratio":1.5}]') == [{"dst-port": "13231", "ratio": "1.5"}]
