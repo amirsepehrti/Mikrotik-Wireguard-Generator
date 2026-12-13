@@ -2,9 +2,11 @@ name: agent-tests
 
 on:
   push:
-    paths: ["agent/**", ".github/workflows/agent-tests.yml"]
+    paths: ["agent/**", "Dockerfile", ".dockerignore", "docker-compose.yml", "index.html", "assets/**", "vendor/**",
+            ".github/workflows/agent-tests.yml"]
   pull_request:
-    paths: ["agent/**", ".github/workflows/agent-tests.yml"]
+    paths: ["agent/**", "Dockerfile", ".dockerignore", "docker-compose.yml", "index.html", "assets/**", "vendor/**",
+            ".github/workflows/agent-tests.yml"]
 
 permissions:
   contents: read
@@ -23,3 +25,26 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install pytest paramiko
       - run: python -m pytest agent/tests -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose config -q
+      - name: Build image
+        run: docker build -t mtagent:ci .
+      - name: Run hardened container and wait until healthy
+        run: |
+          docker run -d --name mtagent-ci -p 127.0.0.1:8765:8765 --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges:true mtagent:ci
+          for i in $(seq 1 30); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' mtagent-ci)
+            [ "$s" = healthy ] && break
+            sleep 2
+          done
+          docker logs mtagent-ci
+          test "$s" = healthy
+          curl -fsS http://127.0.0.1:8765/api/health | grep -q '"ssh"'
+          curl -fsS -o /dev/null http://127.0.0.1:8765/
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8765/)" = 421

@@ -1,0 +1,13 @@
+.git
+.github
+.claude
+**/__pycache__
+**/*.pyc
+.pytest_cache
+agent/tests
+tls
+*.md
+*.zip
+mikrotik-agent-spec*.json
+Dockerfile
+docker-compose.yml

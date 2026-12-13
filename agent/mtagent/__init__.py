@@ -7,4 +7,4 @@ Transports:
 WireGuard only exists on RouterOS v7, so the legacy binary API (8728/8729) is not needed.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
