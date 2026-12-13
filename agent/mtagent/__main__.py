@@ -1,0 +1,191 @@
+"""Command line entry point.
+
+    python3 -m mtagent serve                      # web UI + API on http://127.0.0.1:8765
+    python3 -m mtagent test  --host 192.168.88.1 --user wgagent
+    python3 -m mtagent plan  --spec mikrotik-agent-spec.json
+    python3 -m mtagent apply --spec mikrotik-agent-spec.json --yes
+    python3 -m mtagent fingerprint --host 192.168.88.1
+
+The password is read from $MT_PASSWORD, or prompted for (never pass it on the command line).
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+import webbrowser
+
+from . import __version__
+from .errors import AgentError
+from .planner import Planner, apply, public_plan
+from .server import AgentServer, default_web_root, guess_wan, make_transport
+from .transport_rest import probe_fingerprint
+
+ICON = {"create": "+", "update": "~", "skip": "=", "conflict": "!"}
+
+
+def _router_args(p):
+    p.add_argument("--spec", help="JSON spec downloaded from the web UI (may include router + options)")
+    p.add_argument("--transport", choices=["rest", "ssh"])
+    p.add_argument("--host", help="router address")
+    p.add_argument("--port", type=int)
+    p.add_argument("--scheme", choices=["https", "http"])
+    p.add_argument("--user")
+    p.add_argument("--fingerprint", help="pin the router's TLS (sha256 hex) or SSH (SHA256:…) fingerprint")
+    p.add_argument("--key", dest="key_path", help="SSH private key file (ssh transport)")
+    p.add_argument("--verify-tls", action="store_true", help="verify the HTTPS certificate against system CAs")
+
+
+def _load(args):
+    doc = {}
+    if getattr(args, "spec", None):
+        with open(args.spec, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    router = dict(doc.get("router") or {})
+    for k in ("transport", "host", "port", "scheme", "user", "fingerprint", "key_path"):
+        v = getattr(args, k, None)
+        if v:
+            router[k] = v
+    if getattr(args, "verify_tls", False):
+        router["verify_tls"] = True
+    router.setdefault("transport", "rest")
+    router.setdefault("user", "admin")
+    if not router.get("host"):
+        sys.exit("error: router host missing (--host or router.host in the spec)")
+    pw = os.environ.get("MT_PASSWORD")
+    if pw is None and not router.get("key_path"):
+        pw = getpass.getpass("Password for %s@%s: " % (router["user"], router["host"]))
+    router["password"] = pw or ""
+    return router, doc.get("spec") or ({"resources": doc["resources"]} if "resources" in doc else None), \
+        doc.get("options") or {}
+
+
+def _print_plan(plan):
+    for it in plan["items"]:
+        print(" %s %-9s %-40s %s" % (ICON.get(it["action"], "?"), it["action"], it["label"][:40], it["reason"]))
+    for w in plan.get("warnings", []):
+        print(" ⚠ " + w)
+    s = plan["summary"]
+    print("\n %d to create, %d to update, %d unchanged, %d conflict(s)" %
+          (s["create"], s["update"], s["skip"], s["conflict"]))
+
+
+def cmd_serve(args):
+    root = os.path.realpath(args.web_root or default_web_root())
+    if not os.path.isfile(os.path.join(root, "index.html")):
+        sys.exit("error: index.html not found in %s (use --web-root)" % root)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: listening on %s — router passwords will cross the network in plain HTTP. "
+              "Prefer 127.0.0.1 plus an SSH tunnel." % args.host, file=sys.stderr)
+    srv = AgentServer(args.host, args.port, root, quiet=args.quiet, extra_hosts=args.allow_host or ())
+    url = "http://%s:%d/" % ("127.0.0.1" if args.host in ("0.0.0.0", "127.0.0.1") else args.host,
+                             srv.server_address[1])
+    print("mtagent %s — open %s  (Ctrl+C to stop)" % (__version__, url))
+    if args.open:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye")
+    finally:
+        srv.server_close()
+
+
+def cmd_test(args):
+    router, _, _ = _load(args)
+    with make_transport(router) as t:
+        info = t.connect()
+        print(json.dumps({"router": info, "wan_guess": guess_wan(t),
+                          "wireguard_interfaces": [x.get("name") for x in t.list("interface/wireguard")]},
+                         indent=2, ensure_ascii=False))
+
+
+def cmd_plan(args):
+    router, spec, opts = _load(args)
+    if spec is None:
+        sys.exit("error: --spec with resources is required")
+    with make_transport(router) as t:
+        info = t.connect()
+        print("router: %s — RouterOS %s (%s)\n" % (info.get("identity"), info.get("version"), info.get("board")))
+        plan = public_plan(Planner(t, place_before_drop=opts.get("place_before_drop", True) is not False).plan(spec))
+    _print_plan(plan)
+    return 1 if plan["summary"]["conflict"] else 0
+
+
+def cmd_apply(args):
+    router, spec, opts = _load(args)
+    if spec is None:
+        sys.exit("error: --spec with resources is required")
+    with make_transport(router) as t:
+        info = t.connect()
+        print("router: %s — RouterOS %s (%s)\n" % (info.get("identity"), info.get("version"), info.get("board")))
+        planner = Planner(t, place_before_drop=opts.get("place_before_drop", True) is not False)
+        plan = public_plan(planner.plan(spec))
+        _print_plan(plan)
+        if plan["summary"]["conflict"]:
+            print("\nconflicts found — nothing changed.")
+            return 1
+        if not (plan["summary"]["create"] or plan["summary"]["update"]):
+            print("\nnothing to do.")
+            return 0
+        if not args.yes:
+            if input("\nApply these changes to %s? [y/N] " % router["host"]).strip().lower() not in ("y", "yes"):
+                print("aborted.")
+                return 1
+        res = apply(t, spec, backup=not args.no_backup and opts.get("backup", True) is not False,
+                    rollback_on_error=not args.no_rollback and opts.get("rollback_on_error", True) is not False,
+                    place_before_drop=opts.get("place_before_drop", True) is not False, log=print)
+    if res.get("backup"):
+        print("backup on router: %s" % res["backup"])
+    return 0 if res["ok"] else 2
+
+
+def cmd_fingerprint(args):
+    print(probe_fingerprint(args.host, args.port or 443))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="mtagent", description="Apply WireGuard settings directly to MikroTik.")
+    ap.add_argument("--version", action="version", version=__version__)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("serve", help="run the web UI + local API (default)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--web-root", help="folder that contains index.html (default: repo root)")
+    p.add_argument("--allow-host", action="append", help="extra Host name to accept (e.g. the LXC's DNS name)")
+    p.add_argument("--open", action="store_true", help="open the browser")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_serve)
+
+    for name, fn, hlp in (("test", cmd_test, "check connection / credentials"),
+                          ("plan", cmd_plan, "show what would change (dry run)"),
+                          ("apply", cmd_apply, "apply the spec to the router")):
+        p = sub.add_parser(name, help=hlp)
+        _router_args(p)
+        if name == "apply":
+            p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+            p.add_argument("--no-backup", action="store_true")
+            p.add_argument("--no-rollback", action="store_true")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("fingerprint", help="print the router's HTTPS certificate fingerprint for pinning")
+    p.add_argument("--host", required=True)
+    p.add_argument("--port", type=int)
+    p.set_defaults(fn=cmd_fingerprint)
+
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        args = ap.parse_args(["serve"] + list(argv or sys.argv[1:]))
+    try:
+        rc = args.fn(args)
+    except AgentError as e:
+        print("error: %s" % e, file=sys.stderr)
+        rc = 2
+    return rc or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

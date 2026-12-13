@@ -236,3 +236,25 @@ input[type="checkbox"] { width: auto; accent-color: var(--accent); transform: sc
 }
 .footer a { color: var(--accent-2); text-decoration: none; }
 .footer a:hover { text-decoration: underline; }
+
+/* ---------- direct apply (agent) ---------- */
+.agent-status { font-size: 13px; margin: 0 0 12px; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-soft); line-height: 1.7; }
+.agent-status.ok { color: var(--ok); border-color: rgba(52, 211, 153, .35); }
+.agent-status.warn { color: var(--warn); }
+.agent-status code { background: rgba(255, 255, 255, .06); padding: 1px 6px; border-radius: 5px; direction: ltr; unicode-bidi: embed; }
+.agent-opts { margin-bottom: 12px; }
+.agent-opts .field.check { margin: 0; }
+.agent-actions .btn { flex: 1 1 150px; }
+.plan { margin: 4px 0 12px; }
+.plan-summary { font-size: 13px; margin: 0 0 8px; color: var(--text); }
+.plan-scroll { max-height: 320px; overflow: auto; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); }
+.plan-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.plan-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+.plan-table tr:last-child td { border-bottom: 0; }
+.plan-table td.reason { color: var(--text-dim); }
+.plan-table .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; white-space: nowrap; border: 1px solid currentColor; }
+.plan-table .act-create .pill { color: var(--ok); }
+.plan-table .act-update .pill { color: var(--accent); }
+.plan-table .act-skip .pill { color: var(--text-faint); }
+.plan-table .act-conflict .pill { color: var(--danger); }
+.plan-table .act-conflict td { background: rgba(248, 113, 113, .06); }

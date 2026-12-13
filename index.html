@@ -96,6 +96,10 @@
               <span data-i18n="lblExtra">Extra AllowedIPs (behind router)</span>
               <input id="extraAllowed" type="text" value="192.168.88.0/24" placeholder="192.168.88.0/24,192.168.0.0/24" />
             </label>
+            <label class="field sm" id="wanIfaceField">
+              <span data-i18n="lblWan">WAN interface (NAT)</span>
+              <input id="wanIface" type="text" value="ether1" placeholder="ether1 / pppoe-out1" />
+            </label>
             <label class="field">
               <span data-i18n="lblDns">Client DNS</span>
               <input id="dns" type="text" value="10.10.10.1" placeholder="1.1.1.1, 8.8.8.8" />
@@ -158,13 +162,21 @@
 
         <div class="tabs" role="tablist">
           <button class="tab active" data-tab="script" type="button" data-i18n="tabScript">RouterOS script</button>
+          <button class="tab" data-tab="agent" type="button" data-i18n="tabAgent">⚡ Direct apply (agent)</button>
           <button class="tab" data-tab="curl" type="button" data-i18n="tabCurl">Auto add (curl)</button>
           <button class="tab" data-tab="push" type="button" data-i18n="tabPush">Push (advanced)</button>
         </div>
 
-        <!-- shared router credentials (used by the curl + push tabs) -->
+        <!-- shared router credentials (used by the agent, curl + push tabs) -->
         <div id="credsBlock" class="grid creds" hidden>
-          <label class="field sm">
+          <label class="field sm" id="agentTransportField" hidden>
+            <span data-i18n="lblTransport">Connect via</span>
+            <select id="agentTransport">
+              <option value="rest">REST API (https)</option>
+              <option value="ssh">SSH</option>
+            </select>
+          </label>
+          <label class="field sm" id="routerSchemeField">
             <span data-i18n="lblScheme">Scheme</span>
             <select id="routerScheme">
               <option value="https">https</option>
@@ -196,6 +208,40 @@
             <button class="copy-btn" data-copy="#serverScript" type="button" data-i18n="btnCopy">Copy</button>
             <pre id="serverScript" class="code" data-i18n="placeholderGenerate">Press “Generate” to build the script…</pre>
           </div>
+        </div>
+
+        <!-- Tab: agent (direct apply through the local mtagent) -->
+        <div class="tabpanel" data-panel="agent" hidden>
+          <p id="agentStatus" class="agent-status"></p>
+          <div class="grid agent-opts">
+            <label class="field wide">
+              <span data-i18n="lblFingerprint">Pinned fingerprint (optional)</span>
+              <input id="agentFingerprint" type="text" data-i18n-ph="phFingerprint" placeholder="TLS sha256 hex, or SSH SHA256:…" autocomplete="off" />
+            </label>
+            <label class="field check">
+              <input id="optBackup" type="checkbox" checked />
+              <span data-i18n="lblOptBackup">Backup on the router before changing anything</span>
+            </label>
+            <label class="field check">
+              <input id="optRollback" type="checkbox" checked />
+              <span data-i18n="lblOptRollback">Undo everything if a step fails</span>
+            </label>
+            <label class="field check">
+              <input id="optPlaceBefore" type="checkbox" checked />
+              <span data-i18n="lblOptPlace">Put accept rules above the first drop rule of the chain</span>
+            </label>
+          </div>
+          <div class="dl-row agent-actions">
+            <button id="agentTestBtn" class="btn" type="button" data-i18n="btnAgentTest">🔌 Test connection</button>
+            <button id="agentPlanBtn" class="btn" type="button" data-i18n="btnAgentPlan">🔍 Preview changes</button>
+            <button id="agentApplyBtn" class="btn btn-primary" type="button" disabled data-i18n="btnAgentApply">🚀 Apply to router</button>
+          </div>
+          <div id="agentPlan" class="plan" hidden></div>
+          <pre id="agentLog" class="code log" aria-live="polite"></pre>
+          <div class="dl-row">
+            <button id="agentSpecBtn" class="btn" type="button" data-i18n="btnAgentSpec">⬇ Spec for CLI (.json)</button>
+          </div>
+          <p class="hint" data-i18n="hintAgentCli">Headless / automation: python3 -m mtagent apply --spec mikrotik-agent-spec.json (password from $MT_PASSWORD or prompt). The spec contains the server private key and preshared keys — treat it as a secret.</p>
         </div>
 
         <!-- Tab: curl -->
