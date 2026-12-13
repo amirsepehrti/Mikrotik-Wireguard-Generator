@@ -220,3 +220,24 @@ def test_extra_allowed_host_and_tls(tmp_path):
         finally:
             agent.shutdown()
             agent.server_close()
+
+
+def test_api_wireguard_read_only(env):
+    router, port, creds = env
+    st, body, _ = req(port, "POST", "/api/apply", {"router": creds, "spec": base_spec(peers=2), "confirm": True,
+                                                   "options": {"backup": False}})
+    assert st == 200 and body["ok"]
+    before = json.dumps(router.lists, sort_keys=True)
+    st, body, _ = req(port, "POST", "/api/wireguard", {"router": creds})
+    assert st == 200 and body["ok"] and body["router"]["identity"] == "FakeRouter"
+    wg = body["wireguard"]
+    assert [i["name"] for i in wg["interfaces"]] == ["wg0"] and len(wg["interfaces"][0]["peers"]) == 2
+    raw = json.dumps(body)
+    assert "private-key" not in raw and "preshared-key" not in raw and "PSK0" not in raw
+    assert json.dumps(router.lists, sort_keys=True) == before  # nothing changed on the router
+    # same CSRF rules as the other endpoints
+    st, _, _ = req(port, "POST", "/api/wireguard", {"router": creds}, headers={"Content-Type": "application/json"})
+    assert st == 403
+    creds_bad = dict(creds, password="wrong")
+    st, body, _ = req(port, "POST", "/api/wireguard", {"router": creds_bad})
+    assert st == 502 and "secret" not in json.dumps(body)

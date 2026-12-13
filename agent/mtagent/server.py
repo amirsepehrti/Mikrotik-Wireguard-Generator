@@ -26,6 +26,7 @@ from .errors import AgentError, ConflictError, SpecError
 from .planner import Planner, apply, public_plan
 from .transport_rest import RestTransport
 from .transport_ssh import SshTransport
+from .wgstate import read_wireguard
 
 MAX_BODY = 1 << 20
 STATIC_ALLOW = ("index.html", "assets/", "vendor/", "favicon.ico")
@@ -167,7 +168,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid JSON"})
 
         path = self.path.split("?", 1)[0]
-        routes = {"/api/test": self._api_test, "/api/plan": self._api_plan, "/api/apply": self._api_apply}
+        routes = {"/api/test": self._api_test, "/api/plan": self._api_plan, "/api/apply": self._api_apply,
+                  "/api/wireguard": self._api_wireguard}
         fn = routes.get(path)
         if fn is None:
             return self._json(404, {"error": "unknown endpoint"})
@@ -198,6 +200,13 @@ class AgentHandler(BaseHTTPRequestHandler):
             wan = guess_wan(t)
             names = [x.get("name") for x in t.list("interface/wireguard")]
         return 200, {"ok": True, "router": info, "wan_guess": wan, "wireguard_interfaces": names}
+
+    def _api_wireguard(self, req) -> Tuple[int, Any]:
+        """Read-only: current WireGuard interfaces + peers (no private or preshared keys)."""
+        with make_transport(req.get("router")) as t:
+            info = t.connect()
+            state = read_wireguard(t)
+        return 200, {"ok": True, "router": info, "wireguard": state}
 
     def _api_plan(self, req) -> Tuple[int, Any]:
         with make_transport(req.get("router")) as t:
