@@ -319,10 +319,37 @@ you supply the credentials once and everything is created for you.
 
 ---
 
+## Releases
+Releases are created automatically by `.github/workflows/release.yml` when a SemVer tag is pushed.
+The tag must point to a commit on `main`:
+
+```bash
+git checkout main && git pull --ff-only && git tag -a v1.2.0 -m "v1.2.0" && git push origin v1.2.0
+```
+
+What the workflow does:
+1. Runs the agent tests. If they fail, no release is created.
+2. Checks the tag:
+   - It must look like `vX.Y.Z` or `vX.Y.Z-rc.1`.
+   - It must point to a commit on `main`.
+   - If it differs from `__version__` in `agent/mtagent/__init__.py`, the workflow only warns.
+3. Creates the release:
+   - Release notes come from `.github/release-notes/<tag>.md`. Without that file they are generated automatically.
+   - A tag with a `-suffix` is published as a pre-release.
+   - Attached files: `mikrotik-wireguard-generator-web-<tag>.zip` (the static web app) and `SHA256SUMS`.
+   - An existing release for the tag is never changed.
+
+To redo a failed run, delete the tag and push it again:
+
+```bash
+git push --delete origin v1.2.0 && git tag -d v1.2.0
+```
+
 ## Project layout
 
 ```
 Dockerfile, docker-compose.yml   # container image + hardened compose file
+.github/workflows/release.yml    # tag vX.Y.Z -> tests -> GitHub Release (notes in .github/release-notes/)
 agent/
   mtagent/            # local agent: server.py (UI + API), planner.py (diff/apply/rollback),
                       # transport_rest.py, transport_ssh.py, __main__.py (CLI)

@@ -16,3 +16,4 @@ __pycache__/
 
 # agent specs contain private keys
 mikrotik-agent-spec*.json
+dist/
