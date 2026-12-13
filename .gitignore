@@ -8,3 +8,11 @@ desktop.ini
 
 # misc
 *.log
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# agent specs contain private keys
+mikrotik-agent-spec*.json
