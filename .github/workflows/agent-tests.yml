@@ -3,15 +3,22 @@ name: agent-tests
 on:
   push:
     paths: ["agent/**", "Dockerfile", ".dockerignore", "docker-compose.yml", "index.html", "assets/**", "vendor/**",
-            ".github/workflows/agent-tests.yml"]
+            ".github/workflows/**"]
   pull_request:
     paths: ["agent/**", "Dockerfile", ".dockerignore", "docker-compose.yml", "index.html", "assets/**", "vendor/**",
-            ".github/workflows/agent-tests.yml"]
+            ".github/workflows/**"]
 
 permissions:
   contents: read
 
 jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint workflows (actionlint + shellcheck)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
   pytest:
     runs-on: ubuntu-latest
     strategy:
@@ -38,7 +45,7 @@ jobs:
         run: |
           docker run -d --name mtagent-ci -p 127.0.0.1:8765:8765 --read-only --tmpfs /tmp \
             --cap-drop ALL --security-opt no-new-privileges:true mtagent:ci
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             s=$(docker inspect -f '{{.State.Health.Status}}' mtagent-ci)
             [ "$s" = healthy ] && break
             sleep 2
