@@ -18,11 +18,14 @@ Peers are matched by public key and only updated when their own fields differ.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from .errors import ConflictError, SpecError
+from .errors import ConflictError, RouterError, SpecError
 from .transport import Transport, check_props, norm_value
+from .x25519 import public_from_private
 
 MENUS = {
     "wg-interface": "interface/wireguard",
@@ -51,6 +54,31 @@ def redact(props: Dict[str, str]) -> Dict[str, str]:
     for k, v in props.items():
         out[k] = (v[:4] + "…") if (k in SECRET_KEYS and v) else v
     return out
+
+
+def clamp_key(key: str) -> str:
+    """Curve25519-clamp a base64 private key the way RouterOS stores it (others pass through)."""
+    try:
+        raw = bytearray(base64.b64decode(key, validate=True))
+    except (binascii.Error, ValueError):
+        return key
+    if len(raw) != 32:
+        return key
+    raw[0] &= 248
+    raw[31] = (raw[31] & 127) | 64
+    return base64.b64encode(bytes(raw)).decode("ascii")
+
+
+def is_masked(v: Any) -> bool:
+    """RouterOS shows secrets as ***** to users without the `sensitive` policy."""
+    s = str(v or "")
+    return bool(s) and set(s) == {"*"}
+
+
+def _same(key: str, have: Any, want: Any) -> bool:
+    if key == "private-key":
+        return clamp_key(str(have)) == clamp_key(str(want))
+    return norm_value(have) == norm_value(want)
 
 
 def _is_true(v: Any) -> bool:
@@ -127,8 +155,19 @@ class Planner:
         cur = next((x for x in self._list("interface/wireguard") if x.get("name") == props["name"]), None)
         if cur is None:
             return self._item("wg-interface", label, "create", "new WireGuard interface", props=props)
-        diffs = {k: [cur.get(k), v] for k, v in props.items()
-                 if k in cur and norm_value(cur.get(k)) != norm_value(v)}
+        diffs = {}
+        for k, v in props.items():
+            if k == "private-key":
+                # compare through the public key: immune to masking (*****) and clamping
+                want_pub, have_pub = public_from_private(v), cur.get("public-key")
+                if want_pub and have_pub:
+                    if want_pub != have_pub:
+                        diffs[k] = [have_pub, want_pub]
+                    continue
+                if not cur.get(k) or is_masked(cur.get(k)):
+                    continue  # unknown → cannot compare
+            if k in cur and not _same(k, cur.get(k), v):
+                diffs[k] = [cur.get(k), v]
         if diffs:
             shown = {k: ("(differs)" if k in SECRET_KEYS else "%s → %s" % (a, b)) for k, (a, b) in diffs.items()}
             return self._item("wg-interface", label, "conflict",
@@ -225,8 +264,8 @@ class Planner:
             if k in ("public-key", "interface"):
                 continue
             have = cur.get(k)
-            if have is None:
-                continue  # field not returned by this RouterOS version → cannot compare
+            if have is None or (k in SECRET_KEYS and is_masked(have)):
+                continue  # not returned / masked (no `sensitive` policy) → cannot compare
             same = (_addr_set(have) == _addr_set(v)) if k == "allowed-address" else (norm_value(have) == norm_value(v))
             if not same:
                 changes[k] = ["(secret)" if k in SECRET_KEYS else have, "(secret)" if k in SECRET_KEYS else v]
@@ -312,13 +351,18 @@ def apply(transport: Transport, spec: Any, backup: bool = True, rollback_on_erro
     if backup:
         name = time.strftime("wg-agent-%Y%m%d-%H%M%S")
         log("backup: /system backup save name=%s" % name)
-        transport.run("system/backup/save", {"name": name})
+        try:
+            transport.run("system/backup/save", {"name": name})
+        except RouterError as e:
+            raise RouterError("backup failed, nothing was changed: %s — the router user needs the 'test' and "
+                              "'policy' policies for /system backup save (RouterOS 7.24), or untick the backup "
+                              "option" % e)
         result["backup"] = name + ".backup"
         try:
             transport.run("export", {"file": name})
             result["backup"] += " + %s.rsc" % name
         except Exception as e:  # export is a convenience; the binary backup is what matters
-            log("  (export to %s.rsc failed: %s)" % (name, e))
+            log("  (export to %s.rsc skipped: %s — export to a file needs the 'ftp' policy)" % (name, e))
 
     journal: List[Dict[str, Any]] = []
     try:

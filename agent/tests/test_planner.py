@@ -183,3 +183,34 @@ def test_rest_unreachable():
     t = RestTransport("127.0.0.1", "admin", "x", scheme="http", port=1, timeout=2)
     with pytest.raises(ConnectError):
         t.connect()
+
+
+def test_private_key_is_compared_after_clamping(transport, router):
+    import base64
+    raw = bytes(range(1, 33))  # deliberately not clamped
+    unclamped = base64.b64encode(raw).decode()
+    c = bytearray(raw)
+    c[0] &= 248
+    c[31] = (c[31] & 127) | 64
+    # RouterOS stores the clamped form (seen on RouterOS 7.24.8)
+    router.add("interface/wireguard", {"name": "wg0", "listen-port": "13231", "mtu": "1420",
+                                       "private-key": base64.b64encode(bytes(c)).decode()})
+    plan = Planner(transport).plan(base_spec(priv=unclamped))
+    assert plan["items"][0]["action"] == "skip"
+
+
+def test_masked_secrets_without_sensitive_policy(transport, router):
+    # RouterOS returns ***** for keys when the user lacks the `sensitive` policy
+    apply(transport, base_spec(), backup=False)
+    router.lists["interface/wireguard"][0]["private-key"] = "*****"
+    for p in router.lists["interface/wireguard/peers"]:
+        p["preshared-key"] = "*****"
+    assert {i["action"] for i in Planner(transport).plan(base_spec())["items"]} == {"skip"}
+
+
+def test_backup_permission_error_stops_before_any_change(transport, router):
+    from mtagent.errors import RouterError
+    router.deny_backup = True  # RouterOS 7.24: user without the `test`/`policy` policies
+    with pytest.raises(RouterError, match="'test' and 'policy'"):
+        apply(transport, base_spec(), backup=True)
+    assert router.lists["interface/wireguard"] == [] and router.lists["interface/wireguard/peers"] == []

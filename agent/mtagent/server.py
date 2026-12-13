@@ -11,6 +11,7 @@ Security model:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import mimetypes
 import os
@@ -222,16 +223,27 @@ def guess_wan(t) -> str:
         routes = t.list("ip/route")
     except Exception:
         return ""
-    for r in routes:
+    active = [r for r in routes if str(r.get("active", "")).lower() in ("true", "yes")]
+    for r in active:
         if r.get("dst-address") != "0.0.0.0/0":
             continue
-        if str(r.get("active", "")).lower() not in ("true", "yes"):
-            continue
-        gw = r.get("immediate-gw") or r.get("gateway") or ""
+        gw = (r.get("immediate-gw") or r.get("gateway") or "").split(",")[0]
         if "%" in gw:
             return gw.split("%", 1)[1]
-        if gw and not gw[0].isdigit():
-            return gw
+        try:
+            gw_ip = ipaddress.ip_address(gw)
+        except ValueError:
+            if gw:
+                return gw  # gateway is an interface (pppoe-out1 …)
+            continue
+        # gateway is an IP (SSH print has no immediate-gw): use the connected route that holds it
+        for c in active:
+            g = c.get("gateway") or ""
+            try:
+                if g and not g[0].isdigit() and gw_ip in ipaddress.ip_network(c.get("dst-address", ""), strict=False):
+                    return g
+            except ValueError:
+                continue
     return ""
 
 
