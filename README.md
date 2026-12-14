@@ -24,9 +24,16 @@ locally in your browser — nothing is uploaded anywhere.
   1. **RouterOS script** — paste into Winbox › New Terminal.
   2. **Auto add (`curl` / `.ps1`)** — give it the router user/pass and run the generated REST‑API commands.
   3. **Push (advanced)** — best‑effort `fetch()` from the browser (see caveats).
+- 📡 **Router status (read-only)** — through the agent, shows the WireGuard interfaces and peers that are on the
+  router now: online / idle / never, last handshake, endpoint, rx/tx, whether the firewall really lets UDP in, and the
+  next free client IP. **➕ Add clients to this server** fills the generator from it (no IP or key collisions).
 - 🧠 **Existing server mode** — paste only the server public key to add peers to a router that already has WireGuard.
 - 🌍 **Split / full tunnel** with automatic NAT + forward rules for full tunnel.
-- 🇮🇷 / 🇬🇧 **Bilingual UI** (English / فارسی, RTL aware), dark theme, mobile friendly.
+- 🇮🇷 / 🇬🇧 **Bilingual UI** (English / فارسی, RTL aware), dark theme, mobile friendly, subtle animations
+  (switched off when the OS asks for reduced motion).
+- 🖍 **Readable output** — scripts and configs are syntax-highlighted and wrap instead of scrolling; long scripts fold
+  behind **Show all**; click a QR to enlarge it; **🙈 Hide keys** blurs private keys, preshared keys and QR codes
+  (for screen sharing).
 - 📦 **Offline‑friendly** — `qrcode-generator` and `JSZip` are bundled locally in `vendor/`.
 
 ---
@@ -98,6 +105,28 @@ only the new ones are created. **Do not press ⚡ Generate**, because it creates
 In a later session, switch to *existing server* mode, set *First client IP* to the next free address and
 *# of clients* to how many you want to add. If a new key would reuse an address of an existing peer, the plan
 shows a conflict and nothing is changed.
+
+### Router status (read-only)
+The **📡 Router status** tab reads the router through the agent and changes nothing. It uses the same router
+credentials and transport (REST or SSH) as the agent tab.
+
+For each WireGuard interface it shows:
+- port, MTU, addresses, running/disabled, and the public key (with Copy);
+- **firewall check**: whether an input `accept` rule for its UDP port exists, and whether a blanket drop such as
+  defconf *drop all not coming from LAN* comes **before** it (then clients from the internet cannot connect);
+- every peer: comment, allowed address, current endpoint, last handshake, rx/tx, preshared key yes/no;
+  🟢 *online* = handshake in the last 3 minutes, 🔵 *idle*, ⚪ *never connected*, 🔴 *disabled*;
+- the next free client IP after the highest peer address.
+
+Private keys and preshared keys are **never** sent to the browser (only "has a preshared key"). If the router has
+`/ip cloud` DDNS on, its name is offered as the endpoint.
+
+**➕ Add clients to this server** fills in interface, port, MTU, subnet, server IP and the first free client IP, switches
+to *existing server* mode with the router's public key, and makes **new** client keys (numbered after the existing
+peers). Then set *# of clients* and use Preview → Apply in the agent tab: only the new peers are created.
+
+Auto-refresh (every 10 s) runs only while the tab is visible and stops at the first error, so a wrong password is
+not retried.
 
 ### Docker / Proxmox
 The image (`Dockerfile`) contains the UI and the agent with SSH support. It runs as a non-root user (uid 10001) on
@@ -227,6 +256,12 @@ cd agent && python3 -m mtagent apply --spec /path/to/mikrotik-agent-spec.json
 
 ```bash
 cd agent && python3 -m mtagent fingerprint --host <ROUTER_IP>
+```
+
+Read-only status of the router's WireGuard (add `--json` for scripts and monitoring):
+
+```bash
+cd agent && python3 -m mtagent wireguard --host <ROUTER_IP> --user wg-agent
 ```
 
 Exit codes: `plan` returns 1 if there are conflicts; `apply` returns 2 if it failed (after rollback).

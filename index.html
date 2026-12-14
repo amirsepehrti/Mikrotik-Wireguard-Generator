@@ -21,6 +21,7 @@
       </div>
       <div class="topbar-actions">
         <span class="badge" title="Nothing is sent to any server" data-i18n="badgeLocal">🔒 100% client-side</span>
+        <button id="secretsToggle" class="btn btn-ghost" type="button" aria-pressed="false">🙈 Hide keys</button>
         <button id="langToggle" class="btn btn-ghost" type="button">فارسی</button>
       </div>
     </header>
@@ -163,6 +164,7 @@
         <div class="tabs" role="tablist">
           <button class="tab active" data-tab="script" type="button" data-i18n="tabScript">RouterOS script</button>
           <button class="tab" data-tab="agent" type="button" data-i18n="tabAgent">⚡ Direct apply (agent)</button>
+          <button class="tab" data-tab="live" type="button" data-i18n="tabLive">📡 Router status</button>
           <button class="tab" data-tab="curl" type="button" data-i18n="tabCurl">Auto add (curl)</button>
           <button class="tab" data-tab="push" type="button" data-i18n="tabPush">Push (advanced)</button>
         </div>
@@ -245,6 +247,21 @@
           <p class="hint" data-i18n="hintAgentCli">Headless / automation: python3 -m mtagent apply --spec mikrotik-agent-spec.json (password from $MT_PASSWORD or prompt). The spec contains the server private key and preshared keys — treat it as a secret.</p>
         </div>
 
+        <!-- Tab: live router status (read-only, through the agent) -->
+        <div class="tabpanel" data-panel="live" hidden>
+          <p class="hint" data-i18n="hintLive">Read-only: shows the WireGuard interfaces and peers that are on the router right now.</p>
+          <p id="liveAgentMissing" class="agent-status warn" hidden></p>
+          <div class="live-bar">
+            <button id="liveRefreshBtn" class="btn btn-primary" type="button" data-i18n="btnLiveRefresh">🔄 Read from router</button>
+            <label class="field check live-auto">
+              <input id="liveAuto" type="checkbox" />
+              <span data-i18n="lblLiveAuto">Auto-refresh every 10 s</span>
+            </label>
+          </div>
+          <input id="liveFilter" class="live-filter" type="search" hidden data-i18n-ph="phLiveFilter" placeholder="Filter peers: name, IP or key" autocomplete="off" />
+          <div id="liveOut" class="live" aria-live="polite"></div>
+        </div>
+
         <!-- Tab: curl -->
         <div class="tabpanel" data-panel="curl" hidden>
           <p class="hint" data-i18n="hintCurl">Give the router credentials above and these commands add everything for you (RouterOS v7 REST API). Run in a bash/sh terminal that can reach the router.</p>
@@ -281,6 +298,18 @@
         <p class="empty" data-i18n="emptyClients">No clients yet — fill in the settings and press <strong>Generate</strong>.</p>
       </div>
     </section>
+
+    <!-- enlarged QR (click a client's QR) -->
+    <div id="qrModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="qrModalTitle"></h3>
+          <button id="qrModalClose" class="btn btn-ghost" type="button" data-i18n="modalClose">Close</button>
+        </div>
+        <div class="qr-box qr-big"><canvas id="qrModalCanvas"></canvas></div>
+      </div>
+    </div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
     <footer class="footer">
       <span data-i18n="footerNote">All key generation happens locally in your browser. Nothing is uploaded.</span>

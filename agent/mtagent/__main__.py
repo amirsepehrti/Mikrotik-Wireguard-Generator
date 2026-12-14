@@ -4,6 +4,7 @@
     python3 -m mtagent test  --host 192.168.88.1 --user wgagent
     python3 -m mtagent plan  --spec mikrotik-agent-spec.json
     python3 -m mtagent apply --spec mikrotik-agent-spec.json --yes
+    python3 -m mtagent wireguard --host 192.168.88.1 --user wgagent   # read-only status [--json]
     python3 -m mtagent fingerprint --host 192.168.88.1
 
 The password is read from $MT_PASSWORD, or prompted for (never pass it on the command line).
@@ -22,6 +23,7 @@ from .errors import AgentError
 from .planner import Planner, apply, public_plan
 from .server import AgentServer, default_web_root, guess_wan, make_transport
 from .transport_rest import probe_fingerprint
+from .wgstate import read_wireguard
 
 ICON = {"create": "+", "update": "~", "skip": "=", "conflict": "!"}
 
@@ -150,6 +152,66 @@ def cmd_apply(args):
     return 0 if res["ok"] else 2
 
 
+def human_bytes(n):
+    if n is None:
+        return "-"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
+def human_age(sec):
+    if sec is None:
+        return "never"
+    if sec < 60:
+        return "%ds ago" % sec
+    if sec < 3600:
+        return "%dm %ds ago" % divmod(sec, 60)
+    if sec < 86400:
+        h, r = divmod(sec, 3600)
+        return "%dh %dm ago" % (h, r // 60)
+    d, r = divmod(sec, 86400)
+    return "%dd %dh ago" % (d, r // 3600)
+
+
+def cmd_wireguard(args):
+    router, _, _ = _load(args)
+    with make_transport(router) as t:
+        info = t.connect()
+        state = read_wireguard(t)
+    if args.json:
+        print(json.dumps({"router": info, "wireguard": state}, indent=2, ensure_ascii=False))
+        return 0
+    print("router: %s — RouterOS %s (%s)" % (info.get("identity"), info.get("version"), info.get("board")))
+    if not state["interfaces"]:
+        print("\nno WireGuard interface on this router.")
+    dot = {"online": "●", "idle": "○", "never": "·", "disabled": "×"}
+    for i in state["interfaces"]:
+        fw = i["firewall"]
+        fw_txt = ("input accept OK" if fw["accept"] and not fw["blocked_by"] else
+                  "accept rule is below '%s'" % fw["blocked_by"] if fw["accept"] else "no input accept rule")
+        print("\n%s  port %s  mtu %s  %s%s" % (i.get("name"), i.get("listen-port", "-"), i.get("mtu", "-"),
+                                             ", ".join(i["addresses"]) or "no address",
+                                             "  [disabled]" if i.get("disabled") == "true" else ""))
+        print("  public key: %s" % i.get("public-key", "-"))
+        print("  firewall:   UDP %s — %s" % (i.get("listen-port", "-"), fw_txt))
+        c = i["counts"]
+        print("  peers:      %d (%d online, %d idle, %d never, %d disabled)" %
+              (len(i["peers"]), c["online"], c["idle"], c["never"], c["disabled"]))
+        for p in i["peers"]:
+            ep = p.get("current-endpoint-address") or p.get("endpoint-address") or ""
+            if ep and (p.get("current-endpoint-port") or p.get("endpoint-port")):
+                ep += ":" + (p.get("current-endpoint-port") or p.get("endpoint-port"))
+            print("   %s %-18s %-20s %-14s rx %-10s tx %-10s %s" % (
+                dot.get(p["status"], "?"), (p.get("comment") or p.get("name") or "")[:18],
+                p.get("allowed-address", "")[:20], human_age(p["handshake_seconds"])[:14],
+                human_bytes(p["rx"]), human_bytes(p["tx"]), ep))
+    for p in state["orphan_peers"]:
+        print("\n! peer %s points to missing interface %s" % (p.get("public-key", "")[:12], p.get("interface")))
+    return 0
+
+
 def cmd_fingerprint(args):
     print(probe_fingerprint(args.host, args.port or 443))
 
@@ -176,13 +238,16 @@ def main(argv=None):
 
     for name, fn, hlp in (("test", cmd_test, "check connection / credentials"),
                           ("plan", cmd_plan, "show what would change (dry run)"),
-                          ("apply", cmd_apply, "apply the spec to the router")):
+                          ("apply", cmd_apply, "apply the spec to the router"),
+                          ("wireguard", cmd_wireguard, "show the router's current WireGuard setup (read-only)")):
         p = sub.add_parser(name, help=hlp)
         _router_args(p)
         if name == "apply":
             p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
             p.add_argument("--no-backup", action="store_true")
             p.add_argument("--no-rollback", action="store_true")
+        if name == "wireguard":
+            p.add_argument("--json", action="store_true", help="machine-readable output")
         p.set_defaults(fn=fn)
 
     p = sub.add_parser("fingerprint", help="print the router's HTTPS certificate fingerprint for pinning")

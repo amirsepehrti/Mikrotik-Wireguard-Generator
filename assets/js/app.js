@@ -307,9 +307,87 @@
     downloadBlob(filename, new Blob([text], { type: "text/plain;charset=utf-8" }));
   }
 
+  // ---------- code blocks: highlight, wrap, fold ----------
+  var SECRET_KEY = /^(private-key|preshared-key|PrivateKey|PresharedKey|P|Pass)$/;
+  var JSON_SECRET = /(&quot;(?:private-key|preshared-key)&quot;:&quot;)([^&]*)(&quot;)/g;
+  var TOKEN = /("(?:[^"\\]|\\.)*"|'[^']*')|(^\/[a-z0-9\/ -]*$)|\b(add|set|remove|curl|Send)\b|([A-Za-z$][\w.-]*)(=)/g;
+  var FOLD_LINES = 40;
+
+  function hlLine(kind, line) {
+    if (/^\s*#/.test(line)) return '<span class="hl-c">' + escHtml(line) + "</span>";
+    if (kind === "conf") {
+      if (/^\s*\[[^\]]+\]\s*$/.test(line)) return '<span class="hl-m">' + escHtml(line) + "</span>";
+      var m = line.match(/^(\s*)([A-Za-z]+)(\s*=\s*)(.*)$/);
+      if (!m) return escHtml(line);
+      var v = escHtml(m[4]);
+      v = SECRET_KEY.test(m[2]) ? '<span class="secret">' + v + "</span>" : '<span class="hl-n">' + v + "</span>";
+      return m[1] + '<span class="hl-k">' + escHtml(m[2]) + "</span>" + escHtml(m[3]) + v;
+    }
+    var out = "", last = 0, mm, secretNext = false;
+    TOKEN.lastIndex = 0;
+    while ((mm = TOKEN.exec(line))) {
+      out += escHtml(line.slice(last, mm.index));
+      if (mm[1]) {
+        var str = escHtml(mm[1]).replace(JSON_SECRET, '$1<span class="secret">$2</span>$3');
+        out += '<span class="hl-s' + (secretNext ? " secret" : "") + '">' + str + "</span>";
+        secretNext = false;
+      } else if (mm[2]) out += '<span class="hl-m">' + escHtml(mm[2]) + "</span>";
+      else if (mm[3]) out += '<span class="hl-v">' + mm[3] + "</span>";
+      else if (mm[4]) { out += '<span class="hl-k">' + escHtml(mm[4]) + "</span>="; secretNext = SECRET_KEY.test(mm[4]); }
+      last = TOKEN.lastIndex;
+      if (!mm[0].length) TOKEN.lastIndex++;
+    }
+    return out + escHtml(line.slice(last));
+  }
+
+  // put highlighted text into a <pre>; long blocks start folded (a button unfolds them — no scrollbars)
+  function setCode(el, kind, text) {
+    text = String(text);
+    // one block per source line: wrapped continuation lines get a hanging indent;
+    // the newline stays inside the block so textContent (used by Copy) is the exact text
+    var src = text.split("\n");
+    el.innerHTML = src.map(function (l, i) {
+      return '<span class="ln">' + hlLine(kind, l) + (i < src.length - 1 ? "\n" : "") + "</span>";
+    }).join("");
+    if (el.classList.contains("client-conf")) return;
+    var lines = text.split("\n").length;
+    if (lines <= FOLD_LINES) {
+      el.classList.remove("folded");
+      if (el._foldBtn) el._foldBtn.hidden = true;
+      return;
+    }
+    if (!el._foldBtn) {
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "btn btn-sm fold-btn";
+      (el.parentNode.classList.contains("codewrap") ? el.parentNode : el).insertAdjacentElement("afterend", b);
+      b.addEventListener("click", function () { el._expanded = !el._expanded; applyFold(el); });
+      el._foldBtn = b;
+    }
+    el._lines = lines;
+    el._foldBtn.hidden = false;
+    applyFold(el);
+  }
+  function applyFold(el) {
+    el.classList.toggle("folded", !el._expanded);
+    el._foldBtn.textContent = el._expanded ? t("btnShowLess") : fmt(t("btnShowAll"), { n: el._lines });
+  }
+
+  var toastTimer;
+  function toast(msg) {
+    var el = $("#toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 3200);
+  }
+
   // ---------- rendering ----------
-  function renderClients(s) {
+  var renderedCount = -1;
+  function renderClients(s, animate) {
     var wrap = $("#clients");
+    if (animate === undefined) animate = (state.clients.length !== renderedCount);
+    renderedCount = state.clients.length;
     wrap.innerHTML = "";
     if (!state.clients.length) {
       wrap.innerHTML = '<p class="empty">' + t("emptyClients") + "</p>";
@@ -318,14 +396,15 @@
     state.clients.forEach(function (c, idx) {
       var conf = buildClientConf(c, s);
       var card = document.createElement("div");
-      card.className = "client";
+      card.className = "client" + (animate ? "" : " no-anim");
       card.dataset.idx = idx;
+      if (animate) card.style.animationDelay = Math.min(idx, 12) * 45 + "ms";
       card.innerHTML =
         '<div class="client-head">' +
           '<input class="client-name" type="text" value="' + escapeAttr(c.name) + '" />' +
           '<span class="client-ip">' + c.ip + "</span>" +
         "</div>" +
-        '<div class="qr-box"><canvas></canvas></div>' +
+        '<div class="qr-box" title="' + escAttr(t("qrEnlarge")) + '"><canvas></canvas></div>' +
         '<pre class="client-conf"></pre>' +
         '<div class="client-actions">' +
           '<button class="btn" data-act="conf">' + t("cDownloadConf") + "</button>" +
@@ -334,16 +413,17 @@
           '<button class="btn" data-act="regen">' + t("cRegen") + "</button>" +
         "</div>";
       wrap.appendChild(card);
-      card.querySelector(".client-conf").textContent = conf;
+      setCode(card.querySelector(".client-conf"), "conf", conf);
       drawQr(card.querySelector("canvas"), conf);
     });
   }
 
+  function escAttr(s) { return escHtml(s); }
   function escapeAttr(s) { return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;"); }
 
   function renderDeploy(s) {
-    $("#serverScript").textContent = buildServerScript(s);
-    $("#curlScript").textContent = buildCurl(s);
+    setCode($("#serverScript"), "rsc", buildServerScript(s));
+    setCode($("#curlScript"), "sh", buildCurl(s));
   }
 
   // default the bulk-rename base to the active profile name (falls back to the prefix)
@@ -360,7 +440,7 @@
     var base = ($("#bulkName").value || "").trim() || (lsGet(LS_ACTIVE) || "").trim() || val("namePrefix") || "client";
     state.clients.forEach(function (c, i) { c.name = base + "-" + (i + 1); });
     var s = readSettings();
-    renderClients(s);
+    renderClients(s, false);
     renderDeploy(s);
   }
 
@@ -373,7 +453,7 @@
 
     ensureServerKeys(forceNew);
     syncClients(s, forceNew);
-    renderClients(s);
+    renderClients(s, forceNew ? true : undefined);
     renderDeploy(s);
     agentInvalidate();
     $("#downloadAllBtn").disabled = false;
@@ -504,7 +584,10 @@
     if (reset) el.textContent = "";
     if (msg) { el.textContent += msg + "\n"; el.scrollTop = el.scrollHeight; }
   }
-  function agentBusy(on) {
+  function agentBusy(on, btn) {
+    if (agent.busyBtn) agent.busyBtn.classList.remove("busy");
+    agent.busyBtn = on && btn ? btn : null;
+    if (agent.busyBtn) agent.busyBtn.classList.add("busy");
     ["#agentTestBtn", "#agentPlanBtn"].forEach(function (id) { $(id).disabled = on || !agent.available; });
     $("#agentApplyBtn").disabled = on || !agent.available || !agentPlanApplicable();
   }
@@ -547,6 +630,11 @@
       el.className = "agent-status warn";
       el.innerHTML = t("agentMissing");
     }
+    var miss = $("#liveAgentMissing");
+    miss.hidden = agent.available;
+    if (!agent.available) miss.innerHTML = t("agentMissing");
+    $("#liveRefreshBtn").disabled = !agent.available || live.busy;
+    $("#liveAuto").disabled = !agent.available;
     var sshOpt = $("#agentTransport option[value=ssh]");
     if (sshOpt) sshOpt.disabled = agent.available && agent.transports.indexOf("ssh") === -1;
     agentBusy(false);
@@ -582,7 +670,7 @@
 
   async function agentTest() {
     if (!agentPrecheck()) return;
-    agentBusy(true);
+    agentBusy(true, $("#agentTestBtn"));
     agentLog(t("agentConnecting"), true);
     try {
       var r = await agentCall("/api/test", { router: agentRouter(true) });
@@ -606,8 +694,8 @@
 
   function renderPlan(plan) {
     var box = $("#agentPlan");
-    var rows = plan.items.map(function (it) {
-      return '<tr class="act-' + escHtml(it.action) + '"><td><span class="pill">' + escHtml(t("act_" + it.action)) +
+    var rows = plan.items.map(function (it, k) {
+      return '<tr class="act-' + escHtml(it.action) + '" style="animation-delay:' + Math.min(k, 20) * 25 + 'ms"><td><span class="pill">' + escHtml(t("act_" + it.action)) +
         "</span></td><td>" + escHtml(it.label) + '</td><td class="reason">' + escHtml(it.reason) + "</td></tr>";
     }).join("");
     var sm = plan.summary;
@@ -624,7 +712,7 @@
     var s = agentPrecheck();
     if (!s) return;
     agent.plan = null;
-    agentBusy(true);
+    agentBusy(true, $("#agentPlanBtn"));
     agentLog(t("agentConnecting"), true);
     try {
       var r = await agentCall("/api/plan", { router: agentRouter(true), spec: buildAgentSpec(s), options: agentOptions() });
@@ -644,7 +732,7 @@
     if (!s || !agentPlanApplicable()) return;
     var sm = agent.plan.summary;
     if (!window.confirm(fmt(t("agentConfirm"), { n: sm.create + sm.update, h: val("routerHost") }))) return;
-    agentBusy(true);
+    agentBusy(true, $("#agentApplyBtn"));
     agentLog(t("agentApplying"), true);
     try {
       var r = await agentCall("/api/apply", { router: agentRouter(true), spec: buildAgentSpec(s), options: agentOptions(), confirm: true });
@@ -664,6 +752,181 @@
     }
   }
 
+  // ---------- live router status (read-only, /api/wireguard) ----------
+  var live = { data: null, error: "", busy: false, at: null, timer: null };
+
+  function ago(sec) {
+    if (sec == null) return t("st_never");
+    if (sec < 5) return t("agoNow");
+    if (sec < 60) return fmt(t("agoS"), { n: sec });
+    if (sec < 3600) return fmt(t("agoM"), { n: Math.floor(sec / 60) });
+    if (sec < 86400) return fmt(t("agoH"), { n: Math.floor(sec / 3600) });
+    return fmt(t("agoD"), { n: Math.floor(sec / 86400) });
+  }
+  function hbytes(n) {
+    if (n == null) return "–";
+    var u = ["B", "KiB", "MiB", "GiB", "TiB"], i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(1) : n) + " " + u[i];
+  }
+  function chip(cls, html) { return '<span class="chip' + (cls ? " " + cls : "") + '">' + html + "</span>"; }
+
+  function liveSkeleton() {
+    $("#liveOut").innerHTML = '<div class="skeleton sm"></div><div class="skeleton"></div><div class="skeleton"></div>' +
+      '<p class="hint">' + escHtml(t("liveReading")) + "</p>";
+  }
+
+  async function liveRefresh(silent) {
+    if (live.busy) return;
+    if (!agent.available) { renderAgentStatus(); return; }
+    var err = !val("routerHost") ? t("errRouterHost")
+      : (val("agentTransport") === "ssh" && agent.transports.indexOf("ssh") === -1) ? t("agentNoSsh") : "";
+    if (err) { live.error = err; renderLive(false); return; }
+    live.busy = true;
+    var btn = $("#liveRefreshBtn");
+    btn.classList.add("busy"); btn.disabled = true;
+    if (!live.data && !silent) liveSkeleton();
+    try {
+      var r = await agentCall("/api/wireguard", { router: agentRouter(true) });
+      if (r.status !== 200 || !r.body.ok) {
+        live.error = r.body.error || ("HTTP " + r.status);
+        liveAutoStop(); // never keep retrying with wrong credentials
+      } else {
+        live.data = r.body; live.error = ""; live.at = new Date();
+      }
+    } catch (e) {
+      live.error = e.message; liveAutoStop();
+    } finally {
+      live.busy = false;
+      btn.classList.remove("busy"); btn.disabled = !agent.available;
+      renderLive(!silent);
+    }
+  }
+
+  function liveAutoStop() {
+    clearInterval(live.timer); live.timer = null;
+    $("#liveAuto").checked = false;
+  }
+  function liveAutoSync() {
+    clearInterval(live.timer); live.timer = null;
+    if (!$("#liveAuto").checked) return;
+    live.timer = setInterval(function () {
+      var tab = document.querySelector(".tab.active");
+      if (document.visibilityState === "visible" && tab && tab.dataset.tab === "live") liveRefresh(true);
+    }, 10000);
+    liveRefresh(true);
+  }
+
+  function peerMatches(p, q) {
+    if (!q) return true;
+    return [p.comment, p.name, p["allowed-address"], p["public-key"], p["current-endpoint-address"], p["endpoint-address"]]
+      .some(function (x) { return x && String(x).toLowerCase().indexOf(q) !== -1; });
+  }
+
+  function renderPeer(p, k) {
+    var name = p.comment || p.name || ((p["public-key"] || "").slice(0, 10) + "…");
+    var when = p.status === "disabled" ? t("st_disabled") : ago(p.handshake_seconds);
+    var ep = p["current-endpoint-address"] || p["endpoint-address"] || "";
+    var epPort = p["current-endpoint-port"] || p["endpoint-port"];
+    if (ep && epPort && epPort !== "0") ep += ":" + epPort;
+    var sub = ['<span class="mono">' + escHtml(p["allowed-address"] || "—") + "</span>"];
+    if (ep) sub.push('<span class="mono">⇄ ' + escHtml(ep) + "</span>");
+    if (p.rx != null || p.tx != null) sub.push("<span>rx " + hbytes(p.rx) + " · tx " + hbytes(p.tx) + "</span>");
+    if (p.has_psk !== null) sub.push("<span>" + (p.has_psk ? "🔒 " + escHtml(t("livePsk")) : escHtml(t("liveNoPsk"))) + "</span>");
+    sub.push('<span class="mono" title="' + escAttr(p["public-key"] || "") + '">🔑 ' + escHtml((p["public-key"] || "").slice(0, 12)) + "…</span>");
+    return '<div class="peer st-' + escAttr(p.status) + '" style="animation-delay:' + Math.min(k, 20) * 30 + 'ms">' +
+      '<span class="dot" title="' + escAttr(t("st_" + p.status)) + '"></span>' +
+      '<span class="peer-name">' + escHtml(name) + "</span>" +
+      '<span class="peer-when" title="' + escAttr(t("st_" + p.status)) + '">' + escHtml(when) + "</span>" +
+      '<div class="peer-sub">' + sub.join("") + "</div></div>";
+  }
+
+  function renderLive(animate) {
+    var out = $("#liveOut");
+    var html = live.error ? '<p class="error">✗ ' + escHtml(live.error) + "</p>" : "";
+    var d = live.data;
+    $("#liveFilter").hidden = !(d && d.wireguard.totals.peers);
+    if (!d) { out.innerHTML = html; return; }
+    var r = d.router, wg = d.wireguard, tt = wg.totals;
+    var q = val("liveFilter").toLowerCase();
+    html += '<div class="live-head"><div class="live-router"><b>' + escHtml(r.identity) + "</b> · RouterOS " +
+      escHtml(r.version) + " · " + escHtml(r.board) + " · " + escHtml(r.transport) + "</div>" +
+      '<span class="live-time">' + escHtml(fmt(t("liveUpdated"), { t: live.at.toLocaleTimeString() })) + "</span></div>";
+    var parts = fmt(t("liveTotals"), { i: "\u0001" + tt.interfaces + "\u0002", p: "\u0001" + tt.peers + "\u0002", o: "\u0001" + tt.online + "\u0002" }).split(" · ");
+    html += '<div class="chips">' + parts.map(function (x, k) {
+      return chip(k === 2 && tt.online ? "ok" : "", escHtml(x).replace("\u0001", "<b>").replace("\u0002", "</b>"));
+    }).join("") + "</div>";
+    var epName = wg.endpoint && (wg.endpoint.dns_name || wg.endpoint.public_address);
+    if (epName) {
+      html += '<div class="live-endpoint"><span>' + escHtml(fmt(t("liveEndpoint"), { e: "\u0001" })).replace("\u0001", "<code>" + escHtml(epName) + "</code>") +
+        '</span><button class="btn btn-sm" type="button" data-live="endpoint" data-ep="' + escAttr(epName) + '">' + escHtml(t("liveUseEndpoint")) + "</button></div>";
+    }
+    if (!wg.interfaces.length) html += '<p class="live-empty">' + escHtml(t("liveEmpty")) + "</p>";
+    wg.interfaces.forEach(function (i, k) {
+      var state_ = i.disabled === "true" ? "liveDisabled" : (i.running === "true" ? "liveRunning" : "liveNotRunning");
+      var port = i["listen-port"] || "?";
+      var meta = chip(state_ === "liveRunning" ? "ok" : "", escHtml(t(state_))) +
+        chip("", "UDP <b>" + escHtml(port) + "</b>") + (i.mtu ? chip("", "MTU <b>" + escHtml(i.mtu) + "</b>") : "") +
+        (i.addresses || []).map(function (a) { return chip("", '<b class="mono">' + escHtml(a) + "</b>"); }).join("");
+      var fw = i.firewall || {};
+      var fwCls, fwTxt;
+      if (fw.accept && !fw.blocked_by) { fwCls = "ok"; fwTxt = fmt(t("liveFwOk"), { p: port }); }
+      else if (fw.blocked_by) { fwCls = "miss"; fwTxt = fmt(t(fw.accept ? "liveFwBelow" : "liveFwMissing"), { p: port, b: fw.blocked_by }); }
+      else { fwCls = "bad"; fwTxt = fmt(t("liveFwMissing"), { p: port }); }
+      var c = i.counts || {}, total = (i.peers || []).length;
+      var dist = total ? '<div class="dist">' + ["online", "idle", "never", "disabled"].map(function (st) {
+        return c[st] ? '<i class="d-' + st + '" style="width:' + (100 * c[st] / total) + '%" title="' + escAttr(t("st_" + st) + ": " + c[st]) + '"></i>' : "";
+      }).join("") + "</div>" : "";
+      var shown = (i.peers || []).filter(function (p) { return peerMatches(p, q); });
+      var peers = total ? (shown.length ? shown.map(renderPeer).join("") : '<p class="live-empty">' + escHtml(t("liveNoMatch")) + "</p>")
+        : '<p class="live-empty">' + escHtml(t("liveNoPeers")) + "</p>";
+      var sg = i.suggest;
+      var free = !sg ? escHtml(t("liveNoAddr")) : sg.next_free ? escHtml(fmt(t("liveFree"), { ip: sg.next_free, n: sg.free_after })) : escHtml(fmt(t("liveNoFree"), { c: sg.cidr }));
+      html += '<div class="wg-iface" style="animation-delay:' + k * 70 + 'ms">' +
+        '<div class="wg-iface-head"><span class="wg-iface-name">' + escHtml(i.name) + '</span><div class="wg-iface-meta">' + meta + "</div></div>" +
+        (i["public-key"] ? '<div class="wg-key"><span>' + escHtml(i["public-key"]) + '</span><button class="btn btn-sm" type="button" data-live="copy" data-text="' +
+          escAttr(i["public-key"]) + '" title="' + escAttr(t("liveCopyKey")) + '">' + escHtml(t("btnCopy")) + "</button></div>" : "") +
+        '<div class="fw ' + fwCls + '">' + (fwCls === "ok" ? "✓ " : "⚠ ") + escHtml(fwTxt) + "</div>" +
+        dist + '<div class="peers">' + peers + "</div>" +
+        '<div class="wg-iface-foot"><span class="wg-free">' + free + '</span><button class="btn btn-sm" type="button" data-live="use" data-idx="' + k + '"' +
+        (sg && sg.next_free ? "" : " disabled") + ">" + escHtml(t("liveUseServer")) + "</button></div></div>";
+    });
+    if (wg.orphan_peers && wg.orphan_peers.length) html += '<p class="hint warn">⚠ ' + escHtml(fmt(t("liveOrphans"), { n: wg.orphan_peers.length })) + "</p>";
+    out.classList.toggle("no-anim", !animate);
+    out.innerHTML = html;
+  }
+
+  // fill the generator so new clients go to this existing server without IP or key collisions
+  function liveUseServer(idx) {
+    var i = live.data && live.data.wireguard.interfaces[idx];
+    if (!i || !i.suggest || !i.suggest.next_free) return;
+    var sg = i.suggest;
+    if (!window.confirm(fmt(t("liveUseConfirm"), { n: i.name }))) return;
+    $("#ifaceName").value = i.name;
+    if (i["listen-port"]) $("#listenPort").value = i["listen-port"];
+    if (i.mtu) $("#mtu").value = i.mtu;
+    $("#wgCidr").value = sg.cidr;
+    $("#serverIp").value = sg.server_ip;
+    $("#firstClientIp").value = sg.next_free;
+    if ((intVal("clientCount") || 1) > sg.free_after) $("#clientCount").value = Math.max(1, sg.free_after);
+    $("#serverKeyMode").value = "existing";
+    updateKeyModeUi();
+    $("#serverPub").value = i["public-key"] || "";
+    state.server.pub = i["public-key"] || ""; state.server.priv = "";
+    // fresh client keys (never re-use keys that may already be peers somewhere) + numbering after the existing peers
+    if (build(true)) {
+      var base = val("namePrefix") || "client", start = (i.peers || []).length;
+      state.clients.forEach(function (c, n) { c.name = base + "-" + (start + n + 1); });
+      var s = readSettings();
+      renderClients(s, false); renderDeploy(s);
+    }
+    persistWorking();
+    toast(fmt(t("liveUsed"), { n: i.name, ip: sg.next_free }));
+    var cc = $("#clientCount");
+    cc.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(function () { cc.focus({ preventScroll: true }); cc.select(); }, 350);
+  }
+
   function downloadAgentSpec() {
     var s = readSettings();
     var err = validate(s);
@@ -679,8 +942,9 @@
     var active = document.querySelector(".tab.active");
     var tab = active ? active.dataset.tab : "script";
     $("#credsBlock").hidden = (tab === "script");
-    $("#agentTransportField").hidden = (tab !== "agent");
-    var ssh = (tab === "agent" && val("agentTransport") === "ssh");
+    var viaAgent = (tab === "agent" || tab === "live");
+    $("#agentTransportField").hidden = !viaAgent;
+    var ssh = (viaAgent && val("agentTransport") === "ssh");
     $("#routerSchemeField").hidden = ssh;
     $("#routerPort").placeholder = ssh ? "22" : "443 / 80";
   }
@@ -718,9 +982,10 @@
   // ---------- copy ----------
   function copyText(text, btn) {
     function done() {
-      if (!btn) return;
+      if (!btn) { toast(t("toastCopied")); return; }
       var old = btn.textContent;
       btn.textContent = t("copied"); btn.classList.add("copied");
+      toast(t("toastCopied"));
       setTimeout(function () { btn.textContent = old; btn.classList.remove("copied"); }, 1200);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -752,6 +1017,35 @@
     $("#agentPlanBtn").addEventListener("click", agentPlan);
     $("#agentApplyBtn").addEventListener("click", agentApply);
     $("#agentSpecBtn").addEventListener("click", downloadAgentSpec);
+    $("#liveRefreshBtn").addEventListener("click", function () { liveRefresh(false); });
+    $("#liveAuto").addEventListener("change", liveAutoSync);
+    $("#liveFilter").addEventListener("input", function () { renderLive(false); });
+    $("#liveOut").addEventListener("click", function (e) {
+      var b = e.target.closest("button[data-live]");
+      if (!b) return;
+      if (b.dataset.live === "copy") copyText(b.dataset.text, b);
+      else if (b.dataset.live === "use") liveUseServer(parseInt(b.dataset.idx, 10));
+      else if (b.dataset.live === "endpoint") {
+        $("#endpointHost").value = b.dataset.ep; rebuild(); persistWorking();
+        toast(fmt(t("liveEndpointSet"), { e: b.dataset.ep }));
+      }
+    });
+    $("#secretsToggle").addEventListener("click", function () { applySecrets(!document.body.classList.contains("hide-secrets")); });
+    // enlarge a client's QR
+    $("#clients").addEventListener("click", function (e) {
+      var box = e.target.closest(".qr-box");
+      if (!box) return;
+      var c = state.clients[parseInt(box.closest(".client").dataset.idx, 10)];
+      if (!c) return;
+      $("#qrModalTitle").textContent = c.name + " · " + c.ip;
+      drawQr($("#qrModalCanvas"), buildClientConf(c, readSettings()));
+      $("#qrModal").hidden = false;
+      $("#qrModalClose").focus();
+    });
+    function closeModal() { $("#qrModal").hidden = true; }
+    $("#qrModalClose").addEventListener("click", closeModal);
+    $("#qrModal").addEventListener("click", function (e) { if (e.target === this) closeModal(); });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !$("#qrModal").hidden) closeModal(); });
     $("#agentTransport").addEventListener("change", function () { updateCredsUi(); agentInvalidate(); persistWorking(); });
     ["agentFingerprint", "optBackup", "optRollback", "optPlaceBefore"].forEach(function (id) {
       var el = $("#" + id);
@@ -798,7 +1092,7 @@
       var el = $("#" + id);
       var ev = (el.tagName === "SELECT") ? "change" : "input";
       el.addEventListener(ev, function () {
-        if (state.clients.length) $("#curlScript").textContent = buildCurl(readSettings());
+        if (state.clients.length) setCode($("#curlScript"), "sh", buildCurl(readSettings()));
         agentInvalidate();
         persistWorking();
       });
@@ -857,8 +1151,9 @@
       var idx = parseInt(card.dataset.idx, 10);
       state.clients[idx].name = e.target.value;
       var s = readSettings();
-      card.querySelector(".client-conf").textContent = buildClientConf(state.clients[idx], s);
-      drawQr(card.querySelector("canvas"), card.querySelector(".client-conf").textContent);
+      var conf = buildClientConf(state.clients[idx], s);
+      setCode(card.querySelector(".client-conf"), "conf", conf);
+      drawQr(card.querySelector("canvas"), conf);
       renderDeploy(s); // names appear in comments / curl
     });
     grid.addEventListener("click", function (e) {
@@ -880,7 +1175,7 @@
         var kp = wireguard.generateKeypair();
         c.priv = kp.privateKey; c.pub = kp.publicKey; c.psk = kp.preSharedKey;
         var nc = buildClientConf(c, s);
-        card.querySelector(".client-conf").textContent = nc;
+        setCode(card.querySelector(".client-conf"), "conf", nc);
         drawQr(card.querySelector("canvas"), nc);
         renderDeploy(s);
       }
@@ -1096,6 +1391,14 @@
     return L.join("\r\n");
   }
 
+  function applySecrets(on) {
+    document.body.classList.toggle("hide-secrets", on);
+    var b = $("#secretsToggle");
+    b.textContent = t(on ? "btnShowKeys" : "btnHideKeys");
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+    lsSet("wg_hide_keys", on ? "1" : "");
+  }
+
   // re-render labels when language flips (cards/deploy use translated strings)
   function refreshPushPlaceholder() {
     var log = $("#pushLog");
@@ -1109,9 +1412,12 @@
       refreshPushPlaceholder();
       if ($("#agentStatus")) renderAgentStatus();
       if (agent.plan && !$("#agentPlan").hidden) renderPlan(agent.plan);
+      if (live.data || live.error) renderLive(false);
+      applySecrets(document.body.classList.contains("hide-secrets"));
+      $("#qrModal").hidden = true;
       if (state.clients.length) {
         var s = readSettings();
-        renderClients(s);
+        renderClients(s, false);
         renderDeploy(s);
       }
     }
@@ -1121,6 +1427,7 @@
   document.addEventListener("DOMContentLoaded", function () {
     window.I18N.init();
     refreshPushPlaceholder();
+    applySecrets(lsGet("wg_hide_keys") === "1");
     $("#serverPub").setAttribute("readonly", "readonly");
     bind();
     refreshProfiles();
